@@ -13,15 +13,19 @@ pub struct Measure {
     first: f64,
 }
 
+/// Swings smaller than this many ADC counts have no frequency.
+const NOISE_COUNTS: f32 = 4.0;
+
 /// Frequency comes from rising crossings of the midpoint, with hysteresis to reject noise.
-pub fn measure(v: &[f32], rate: f64) -> Measure {
+/// `step` is volts per ADC count on the range the capture was taken with.
+pub fn measure(v: &[f32], rate: f64, step: f32) -> Measure {
     let min = v.iter().copied().fold(f32::INFINITY, f32::min);
     let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mean = v.iter().sum::<f32>() / v.len() as f32;
     let vpp = max - min;
     let mut m = Measure { min, max, mean, vpp, ..Default::default() };
-    // A few ADC counts of wobble on the high range is noise.
-    if vpp < 0.2 && vpp < mean.abs() * 0.5 + 0.04 {
+    // A few ADC counts of wobble is noise, whatever the input range.
+    if vpp < NOISE_COUNTS * step {
         return m;
     }
     let (mid, hyst) = ((max + min) / 2.0, vpp * 0.15);
@@ -127,14 +131,27 @@ mod tests {
 
     #[test]
     fn frequency_and_phase() {
-        let (a, b) = (measure(&sine(5.3, 2.0, 0.0), 1024.0), measure(&sine(5.3, 1.0, -PI / 2.0), 1024.0));
+        let (a, b) = (measure(&sine(5.3, 2.0, 0.0), 1024.0, 0.05), measure(&sine(5.3, 1.0, -PI / 2.0), 1024.0, 0.05));
         assert!((a.freq.unwrap() - 5.3).abs() < 0.01);
         assert!((phase(&a, &b, 1024.0).unwrap() - 90.0).abs() < 1.0);
     }
 
     #[test]
     fn dc_has_no_frequency() {
-        assert!(measure(&[5.0, 5.05].repeat(512), 1024.0).freq.is_none());
+        assert!(measure(&[5.0, 5.05].repeat(512), 1024.0, 0.05).freq.is_none());
+    }
+
+    #[test]
+    fn noise_near_zero_has_no_frequency() {
+        // What an unplugged high-range input reads: two counts of wobble around 0 V.
+        let noise: Vec<f32> = (0..1024).map(|i| [0.0, -0.05, -0.1, -0.05][i % 4]).collect();
+        assert!(measure(&noise, 1024.0, 0.05).freq.is_none());
+    }
+
+    #[test]
+    fn small_signal_on_low_range_is_measured() {
+        let m = measure(&sine(5.3, 0.1, 0.0), 1024.0, 0.006);
+        assert!((m.freq.unwrap() - 5.3).abs() < 0.01, "{m:?}");
     }
 
     #[test]

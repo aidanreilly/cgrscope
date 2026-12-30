@@ -329,7 +329,7 @@ mod tests {
         let s = Settings::default();
         let f = d.capture(&s, &mut || false).unwrap().unwrap();
         assert!(f.triggered);
-        let a = dsp::measure(&f.volts[0], s.rate());
+        let a = dsp::measure(&f.volts[0], s.rate(), s.range(0).step());
         assert!((a.freq.unwrap() - 110.0).abs() < 1.0, "{a:?}");
         assert!((a.vpp - 10.0).abs() < 0.4, "{a:?}");
         // The trace must rise through the trigger level at the trigger index.

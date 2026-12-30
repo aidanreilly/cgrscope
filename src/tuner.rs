@@ -132,7 +132,7 @@ mod tests {
     fn settle(t: &mut Tuner, d: &mut Device, s: &mut Settings) -> f64 {
         for _ in 0..60 {
             let f = d.capture(s, &mut || false).unwrap().unwrap();
-            s.timebase = t.push(dsp::measure(&f.volts[0], s.rate()).freq, s.timebase);
+            s.timebase = t.push(dsp::measure(&f.volts[0], s.rate(), s.range(0).step()).freq, s.timebase);
             if t.count() == AVERAGE {
                 return t.average().unwrap();
             }

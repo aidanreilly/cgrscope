@@ -196,7 +196,8 @@ impl App {
             return;
         }
         let rate = f.settings.rate();
-        self.measures = [dsp::measure(&f.volts[0], rate), dsp::measure(&f.volts[1], rate)];
+        let s = &f.settings;
+        self.measures = [0, 1].map(|c| dsp::measure(&f.volts[c], rate, s.range(c).step()));
         if self.view == View::Tuner && f.settings.timebase == self.settings.timebase && f.settings.source == self.settings.source {
             let m = self.measures[self.channel];
             self.settings.timebase = self.tuner.push(m.freq, f.settings.timebase);

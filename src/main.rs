@@ -72,8 +72,8 @@ fn probe(name: &str, dev: &mut Device) -> Result<()> {
         start.elapsed().as_millis(),
         if frame.triggered { "triggered" } else { "free-running" }
     );
-    for (label, v) in ["A", "B"].iter().zip(&frame.volts) {
-        let m = dsp::measure(v, s.rate());
+    for (c, (label, v)) in ["A", "B"].iter().zip(&frame.volts).enumerate() {
+        let m = dsp::measure(v, s.rate(), s.range(c).step());
         let f = m.freq.map_or("no frequency".into(), |f| format!("{f:.2} Hz"));
         println!("input {label}   {:+.2} V to {:+.2} V, mean {:+.2} V, {f}", m.min, m.max, m.mean);
     }
