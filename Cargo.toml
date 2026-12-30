@@ -1,0 +1,15 @@
+[package]
+name = "cgrscope"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal oscilloscope for the Syscomp CircuitGear CGR-101"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+# No default features: avoids a build dependency on libudev.
+serialport = { version = "4", default-features = false }
+
+[profile.release]
+lto = "thin"
