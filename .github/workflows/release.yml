@@ -34,7 +34,7 @@ jobs:
         run: |
           name=cgrscope-$GITHUB_REF_NAME-x86_64-linux
           mkdir "$name"
-          cp target/release/cgrscope README.md "$name"/
+          cp -r target/release/cgrscope README.md install.sh uninstall.sh assets "$name"/
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
 

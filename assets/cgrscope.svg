@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4a5260"/>
+      <stop offset="1" stop-color="#2b3039"/>
+    </linearGradient>
+    <radialGradient id="glass" cx="0.5" cy="0.45" r="0.75">
+      <stop offset="0" stop-color="#0f2a1e"/>
+      <stop offset="1" stop-color="#06120c"/>
+    </radialGradient>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%">
+      <feGaussianBlur stdDeviation="2.2" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="screen"><rect x="18" y="20" width="92" height="72" rx="6"/></clipPath>
+  </defs>
+  <!-- Case -->
+  <rect x="8" y="10" width="112" height="108" rx="16" fill="url(#case)"/>
+  <rect x="8.5" y="10.5" width="111" height="107" rx="15.5" fill="none" stroke="#ffffff" stroke-opacity="0.12"/>
+  <!-- Screen -->
+  <rect x="18" y="20" width="92" height="72" rx="6" fill="url(#glass)"/>
+  <g clip-path="url(#screen)" stroke="#3ddc84" stroke-opacity="0.18" stroke-width="1">
+    <path d="M36.4 20v72M54.8 20v72M73.2 20v72M91.6 20v72M18 38h92M18 74h92"/>
+    <path d="M18 56h92M64 20v72" stroke-opacity="0.32"/>
+  </g>
+  <!-- Trace: one and a half cycles of a sine -->
+  <path clip-path="url(#screen)" filter="url(#glow)" fill="none" stroke="#5cff9d" stroke-width="3.2" stroke-linecap="round"
+        d="M18 56 C26 56 28 33 36.4 33 S47 79 54.8 79 S65 33 73.2 33 S84 79 91.6 79 S102 56 110 56"/>
+  <!-- Controls -->
+  <circle cx="34" cy="105" r="6" fill="#1d2128"/>
+  <circle cx="34" cy="105" r="4.2" fill="#8a93a3"/>
+  <rect x="33.2" y="100.8" width="1.6" height="3.6" rx="0.8" fill="#1d2128"/>
+  <circle cx="54" cy="105" r="6" fill="#1d2128"/>
+  <circle cx="54" cy="105" r="4.2" fill="#8a93a3"/>
+  <rect x="53.2" y="100.8" width="1.6" height="3.6" rx="0.8" fill="#1d2128" transform="rotate(50 54 105)"/>
+  <rect x="72" y="101" width="12" height="8" rx="2" fill="#f2b33d"/>
+  <rect x="90" y="101" width="12" height="8" rx="2" fill="#5a6372"/>
+</svg>

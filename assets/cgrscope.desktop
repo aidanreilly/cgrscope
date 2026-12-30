@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=cgrscope
+GenericName=Oscilloscope
+Comment=Terminal oscilloscope for the Syscomp CircuitGear CGR-101
+Icon=cgrscope
+Exec=sh -c "cgrscope || { echo; printf 'Press enter to close. '; read _; }"
+Terminal=true
+Categories=Development;Electronics;Engineering;
+Keywords=scope;oscilloscope;CircuitGear;CGR-101;synth;tuner;

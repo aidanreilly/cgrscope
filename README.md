@@ -6,24 +6,53 @@ It talks to the hardware through the `ftdi_sio` driver that ships with the Linux
 
 **Note:** The driver follows the command reference in the Syscomp manual. It has been tested against simulated hardware only, so run `--probe` first.
 
+## Install
+
+Both ways below install the `cgrscope` command to `~/.local/bin`, and add a cgrscope app with a scope icon to your desktop's app list. The app opens the scope in your default terminal.
+
+To install somewhere else, set `PREFIX`, for example `PREFIX=/usr/local sudo -E ./install.sh`.
+
+### From a release
+
+Download and unpack the latest Linux x86_64 build from the [releases page](https://github.com/aidanreilly/cgrscope/releases), then run the install script. For 0.0.1:
+
+```
+curl -LO https://github.com/aidanreilly/cgrscope/releases/download/0.0.1/cgrscope-0.0.1-x86_64-linux.tar.gz
+tar xzf cgrscope-0.0.1-x86_64-linux.tar.gz
+cd cgrscope-0.0.1-x86_64-linux
+./install.sh
+```
+
+Each release also has a `.sha256` file. To check the download, put it next to the archive and run `sha256sum -c cgrscope-0.0.1-x86_64-linux.tar.gz.sha256`.
+
+### From source
+
+You need a Rust toolchain, from [rustup](https://rustup.rs) or your distribution. Clone the repository and run the install script, which builds a release binary first:
+
+```
+git clone https://github.com/aidanreilly/cgrscope.git
+cd cgrscope
+./install.sh
+```
+
+To build without installing, run `cargo build --release`. The binary is `target/release/cgrscope`.
+
+### Uninstall
+
+Run `./uninstall.sh` from the release folder or the source tree, with the same `PREFIX` if you set one.
+
 ## Getting started
-
-Build it:
-
-```
-cargo build --release
-```
 
 Try it without any hardware:
 
 ```
-./target/release/cgrscope --demo --xy
+cgrscope --demo --xy
 ```
 
 Plug in the CGR-101 and check that it answers:
 
 ```
-./target/release/cgrscope --probe
+cgrscope --probe
 ```
 
 This prints the identity string, the calibration offsets, and one capture from each input. If you get a permission error, add yourself to the group that owns the port, for example:
@@ -37,7 +66,7 @@ Log out and back in for that to take effect. On Arch the group is `uucp`.
 Then start the scope:
 
 ```
-./target/release/cgrscope
+cgrscope
 ```
 
 If captures fail, try a longer pause between commands, for example `--pace 100`.
@@ -89,7 +118,7 @@ The tuner measures pitch only. Check your 1 V steps with a good multimeter, beca
 Press `w` to save the table to a CSV file. To try it without hardware, run this:
 
 ```
-./target/release/cgrscope --demo-vco --tune
+cgrscope --demo-vco --tune
 ```
 
 The simulated oscillator goes up an octave every 8 seconds and is 6 cents wide per octave.
