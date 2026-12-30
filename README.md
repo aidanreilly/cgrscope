@@ -16,7 +16,7 @@ If the plots look dotted in a terminal that supports graphics, check that you're
 
 Both ways below install the `cgrscope` command to `~/.local/bin`, and add a cgrscope app with a scope icon to your desktop's app list. The app opens the scope in your default terminal.
 
-To install somewhere else, set `PREFIX`, for example `PREFIX=/usr/local sudo -E ./install.sh`.
+To install somewhere else, set `PREFIX`, for example `sudo env PREFIX=/usr/local ./install.sh`.
 
 ### From a release
 

@@ -17,6 +17,8 @@ fi
 install -Dm755 "$bin" "$prefix/bin/cgrscope"
 install -Dm644 "$here/assets/cgrscope.svg" "$prefix/share/icons/hicolor/scalable/apps/cgrscope.svg"
 install -Dm644 "$here/assets/cgrscope.desktop" "$prefix/share/applications/cgrscope.desktop"
+# Desktop sessions often lack ~/.local/bin in PATH, so point the launcher at the full path.
+sed -i "s|cgrscope \|\||'$prefix/bin/cgrscope' \|\||" "$prefix/share/applications/cgrscope.desktop"
 
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$prefix/share/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -qtf "$prefix/share/icons/hicolor" || true
