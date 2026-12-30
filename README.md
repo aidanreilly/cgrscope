@@ -11,25 +11,25 @@ It talks to the hardware through the `ftdi_sio` driver that ships with the Linux
 Build it:
 
 ```
-$ cargo build --release
+cargo build --release
 ```
 
 Try it without any hardware:
 
 ```
-$ ./target/release/cgrscope --demo --xy
+./target/release/cgrscope --demo --xy
 ```
 
 Plug in the CGR-101 and check that it answers:
 
 ```
-$ ./target/release/cgrscope --probe
+./target/release/cgrscope --probe
 ```
 
 This prints the identity string, the calibration offsets, and one capture from each input. If you get a permission error, add yourself to the group that owns the port, for example:
 
 ```
-$ sudo usermod -aG dialout $USER
+sudo usermod -aG dialout $USER
 ```
 
 Log out and back in for that to take effect. On Arch the group is `uucp`.
@@ -37,7 +37,7 @@ Log out and back in for that to take effect. On Arch the group is `uucp`.
 Then start the scope:
 
 ```
-$ ./target/release/cgrscope
+./target/release/cgrscope
 ```
 
 If captures fail, try a longer pause between commands, for example `--pace 100`.
@@ -89,7 +89,7 @@ The tuner measures pitch only. Check your 1 V steps with a good multimeter, beca
 Press `w` to save the table to a CSV file. To try it without hardware, run this:
 
 ```
-$ ./target/release/cgrscope --demo-vco --tune
+./target/release/cgrscope --demo-vco --tune
 ```
 
 The simulated oscillator goes up an octave every 8 seconds and is 6 cents wide per octave.
