@@ -4,7 +4,13 @@
 
 It talks to the hardware through the `ftdi_sio` driver that ships with the Linux kernel, so there's no vendor driver to install.
 
-**Note:** The driver follows the command reference in the Syscomp manual. It has been tested against simulated hardware only, so run `--probe` first.
+The driver follows the command reference in the Syscomp manual.
+
+## Terminals
+
+The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser.
+
+If the plots look dotted in a terminal that supports graphics, check that you're not running inside `tmux` or `screen`. You can also force either mode with `--graphics kitty` or `--graphics text`.
 
 ## Install
 
@@ -75,16 +81,17 @@ If captures fail, try a longer pause between commands, for example `--pace 100`.
 
 | Key | Action |
 |---|---|
+| `?` | Show or hide the full list of keys |
 | `tab`, `1` `2` `3` `4` | Switch between time, X-Y, spectrum and tuner views |
 | `←` `→` | Timebase |
-| `↑` `↓` | Volts per division for the selected channel |
+| `↑` `↓` | Volts per division for the selected channel, or the overall scale in the X-Y view |
 | `a` `b` | Select a channel |
 | `h` | Hide or show the selected channel |
 | `j` `k` | Move the trace down or up |
 | `[` `]` `0` | Trigger level down, up, or back to 0 V |
 | `t` `e` `m` | Trigger source, edge, and auto or normal mode |
 | `s` | Single shot: wait for one trigger, then stop |
-| `f` | Fit the signal to the screen |
+| `f` | Fit the signal to the screen, with each input in its own half. In the X-Y view, go back to automatic scale and timebase |
 | `p` | Persistence, from 1 to 60 captures |
 | `space` | Stop or run |
 | `w` | Save the last capture to a CSV file in the current directory |
@@ -99,6 +106,12 @@ You can still change the timebase and volts per division while stopped, which re
 ## Lissajous figures
 
 Patch one oscillator to input A and another to input B, then press `2`. The bottom line shows the nearest whole-number ratio and how many cents you are away from it. Tune until the figure stops turning. Press `p` for longer trails.
+
+The X-Y view picks its own scale and timebase, and draws about one closed figure from each capture. This keeps the lines crisp when the oscillators are slightly out of tune, because the figure has no time to turn while it's being drawn. Press `←` or `→` to set the timebase by hand and draw the whole capture, or `f` to go back to automatic.
+
+## Level meters
+
+Each input has a meter that runs from -10 V to +10 V. The bar covers the lowest to the highest voltage in the last capture, with a tick at 0 V. It turns red when the signal goes past 10 V or clips the input range.
 
 ## Tuning and 1V/oct calibration
 
@@ -128,5 +141,6 @@ The simulated oscillator goes up an octave every 8 seconds and is 6 cents wide p
 * The inputs take ±25 V, with 52 mV per step at 1 V/div and above. Below 1 V/div, the range is about ±2.5 V at 6 mV per step.
 * Each capture is 1024 samples per channel and takes about 180 ms to cross the serial link. This caps the refresh rate at about 5 captures per second.
 * The slowest capture covers 1.7 seconds, so slower LFOs and envelopes don't fit on one screen.
+* Traces are lightly smoothed on screen to hide the steps between converter counts. Measurements and CSV files use the raw samples.
 * There is no anti-aliasing filter. If a frequency looks wrong, use a faster timebase and check that it stays put.
 * The instrument ground is connected to the computer ground. Never connect it to mains.

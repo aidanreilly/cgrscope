@@ -6,6 +6,8 @@ description = "Terminal oscilloscope for the Syscomp CircuitGear CGR-101"
 
 [dependencies]
 anyhow = "1"
+flate2 = "1"
+libc = "0.2"
 clap = { version = "4", features = ["derive"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # No default features: avoids a build dependency on libudev.

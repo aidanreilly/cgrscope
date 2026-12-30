@@ -15,7 +15,7 @@ pub const TIMEBASES: [(f64, u8); 20] = [
     (100e-6, 5), (200e-6, 6), (500e-6, 7), (1e-3, 8), (2e-3, 9),
     (5e-3, 10), (10e-3, 11), (20e-3, 12), (50e-3, 14), (100e-3, 15),
 ];
-pub const VDIVS: [f32; 8] = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0];
+pub const VDIVS: [f32; 9] = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
 /// Trigger position as a fraction of the screen, from the left.
 pub const TRIGGER_POS: f64 = 0.1;
 /// The original software places the trigger five samples early.

@@ -90,6 +90,27 @@ pub fn note(freq: f64) -> Option<(String, f64)> {
     Some((name, (midi - n) * 100.0))
 }
 
+/// Smooths the steps between ADC counts for drawing, and leaves real edges alone.
+/// Neighbors are averaged in pairs, and only when both are within a few counts.
+pub fn smooth(v: &[f32], step: f32) -> Vec<f32> {
+    const REACH: usize = 6;
+    let near = step * 3.5;
+    (0..v.len())
+        .map(|i| {
+            let (mut sum, mut n) = (v[i], 1.0);
+            for d in 1..=REACH.min(i).min(v.len() - 1 - i) {
+                let (a, b) = (v[i - d], v[i + d]);
+                if (a - v[i]).abs() > near || (b - v[i]).abs() > near {
+                    break;
+                }
+                sum += a + b;
+                n += 2.0;
+            }
+            sum / n
+        })
+        .collect()
+}
+
 /// Hann-windowed amplitude spectrum in dB relative to 1 V peak. Bin 0 is DC.
 /// The input length must be a power of two.
 pub fn spectrum(v: &[f32]) -> Vec<f32> {
@@ -161,6 +182,16 @@ mod tests {
         assert!(c.abs() < 0.01);
         assert_eq!(note(440.0).unwrap().0, "A4");
         assert_eq!(note(261.63).unwrap().0, "C4");
+    }
+
+    #[test]
+    fn smoothing_removes_steps_and_keeps_edges() {
+        let ideal: Vec<f32> = (0..200).map(|i| i as f32 * 0.015).collect();
+        let coarse: Vec<f32> = ideal.iter().map(|v| (v / 0.05).round() * 0.05).collect();
+        let worst = |v: &[f32]| v.iter().zip(&ideal).skip(6).take(188).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(worst(&smooth(&coarse, 0.05)) < worst(&coarse) * 0.6);
+        let square = [[-5.0f32; 8], [5.0; 8]].concat().repeat(4);
+        assert_eq!(smooth(&square, 0.05), square);
     }
 
     #[test]

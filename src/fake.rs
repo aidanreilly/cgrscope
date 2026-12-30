@@ -11,6 +11,8 @@ enum Input {
     Fifth,
     #[cfg_attr(not(test), allow(dead_code))]
     Tone(f64),
+    /// A saw on A and a square on B.
+    Pair(f64, f64),
     /// Steps up an octave every eight seconds, 6 cents sharp each time.
     Vco,
 }
@@ -61,6 +63,10 @@ impl Fake {
         Fake { input: Input::Tone(hz), ..Self::new() }
     }
 
+    pub fn pair(a: f64, b: f64) -> Self {
+        Fake { input: Input::Pair(a, b), ..Self::new() }
+    }
+
     pub fn vco() -> Self {
         Fake { input: Input::Vco, ..Self::new() }
     }
@@ -68,6 +74,8 @@ impl Fake {
     /// Two oscillators a fifth apart, the upper one slightly sharp so the figure turns.
     fn signal(&self, channel: usize, t: f64) -> f64 {
         let hz = match self.input {
+            Input::Pair(a, _) if channel == 0 => return 10.0 * (a * t).fract() - 5.0,
+            Input::Pair(_, b) => return if (b * t).fract() < 0.5 { 5.0 } else { -5.0 },
             Input::Fifth => None,
             Input::Tone(hz) => Some(hz),
             Input::Vco => Some(65.406 * 2f64.powf((t / 8.0).floor().rem_euclid(6.0) * 1206.0 / 1200.0)),

@@ -1,14 +1,26 @@
 mod device;
 mod dsp;
 mod fake;
+mod gfx;
 mod protocol;
 mod tuner;
 mod ui;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use device::{Device, Settings};
 use std::time::{Duration, Instant};
+
+/// How the plots are drawn.
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+pub enum Graphics {
+    /// Use pixels if the terminal supports them.
+    Auto,
+    /// Pixels, through the Kitty graphics protocol.
+    Kitty,
+    /// Dots made of text characters. Works everywhere.
+    Text,
+}
 
 /// Terminal oscilloscope for the Syscomp CircuitGear CGR-101.
 #[derive(Parser)]
@@ -32,6 +44,12 @@ struct Args {
     /// Start in the tuner view.
     #[arg(long, conflicts_with = "xy")]
     tune: bool,
+    /// How to draw the plots.
+    #[arg(long, value_enum, default_value_t = Graphics::Auto)]
+    graphics: Graphics,
+    /// Input frequencies for the simulated hardware, such as 551,1084.
+    #[arg(long, value_delimiter = ',', requires = "demo", hide = true)]
+    demo_hz: Vec<f64>,
     /// Pause after each command, in milliseconds. Raise this if captures fail.
     #[arg(long, default_value_t = 2)]
     pace: u64,
@@ -41,7 +59,11 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let pace = Duration::from_millis(args.pace);
     let (name, mut dev) = if args.demo || args.demo_vco {
-        let fake = if args.demo_vco { fake::Fake::vco() } else { fake::Fake::new() };
+        let fake = match args.demo_hz[..] {
+            _ if args.demo_vco => fake::Fake::vco(),
+            [a, b] => fake::Fake::pair(a, b),
+            _ => fake::Fake::new(),
+        };
         ("demo".to_string(), Device::open(Box::new(fake), pace)?)
     } else {
         device::connect(args.port.as_deref(), pace)?
@@ -56,7 +78,7 @@ fn main() -> Result<()> {
     } else {
         ui::View::Time
     };
-    ui::run(name, dev, view)
+    ui::run(name, dev, view, args.graphics)
 }
 
 fn probe(name: &str, dev: &mut Device) -> Result<()> {
