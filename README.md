@@ -8,7 +8,7 @@ The driver follows the command reference in the Syscomp manual.
 
 ## Terminals
 
-The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser.
+The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser. In text mode, the bottom edge of the plot says so.
 
 If the plots look dotted in a terminal that supports graphics, check that you're not running inside `tmux` or `screen`. You can also force either mode with `--graphics kitty` or `--graphics text`.
 
@@ -20,16 +20,16 @@ To install somewhere else, set `PREFIX`, for example `sudo env PREFIX=/usr/local
 
 ### From a release
 
-Download and unpack the latest Linux x86_64 build from the [releases page](https://github.com/aidanreilly/cgrscope/releases), then run the install script. For 0.0.3:
+Download and unpack the latest Linux x86_64 build from the [releases page](https://github.com/aidanreilly/cgrscope/releases), then run the install script. For 0.0.4:
 
 ```
-curl -LO https://github.com/aidanreilly/cgrscope/releases/download/0.0.3/cgrscope-0.0.3-x86_64-linux.tar.gz
-tar xzf cgrscope-0.0.3-x86_64-linux.tar.gz
-cd cgrscope-0.0.3-x86_64-linux
+curl -LO https://github.com/aidanreilly/cgrscope/releases/download/0.0.4/cgrscope-0.0.4-x86_64-linux.tar.gz
+tar xzf cgrscope-0.0.4-x86_64-linux.tar.gz
+cd cgrscope-0.0.4-x86_64-linux
 ./install.sh
 ```
 
-Each release also has a `.sha256` file. To check the download, put it next to the archive and run `sha256sum -c cgrscope-0.0.3-x86_64-linux.tar.gz.sha256`.
+Each release also has a `.sha256` file. To check the download, put it next to the archive and run `sha256sum -c cgrscope-0.0.4-x86_64-linux.tar.gz.sha256`.
 
 ### From source
 

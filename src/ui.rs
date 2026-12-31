@@ -946,6 +946,7 @@ impl App {
 }
 
 const DB: [f64; 2] = [-70.0, 30.0];
+const TEXT_MODE_NOTE: &str = " text mode: run in Ghostty or Kitty for sharp plots ";
 const DB_LINES: [f64; 5] = [-60.0, -40.0, -20.0, 0.0, 20.0];
 
 /// Lowest and highest frequency in a capture, as powers of ten.
@@ -1001,8 +1002,13 @@ fn cell_pixels() -> (usize, usize) {
     }
 }
 
+/// The border for plots drawn with text characters. Only used when pixels are not available,
+/// so it also says how to get them.
 fn plain_block(title: &str) -> Block<'_> {
-    Block::bordered().border_style(Color::DarkGray).title(title)
+    Block::bordered()
+        .border_style(Color::DarkGray)
+        .title(title)
+        .title_bottom(Line::from(TEXT_MODE_NOTE.gray()).right_aligned())
 }
 
 fn plain_canvas<F: Fn(&mut Context)>(x: [f64; 2], y: [f64; 2], paint: F) -> Canvas<'static, F> {
