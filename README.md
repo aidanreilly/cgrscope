@@ -6,6 +6,8 @@ It talks to the hardware through the `ftdi_sio` driver that ships with the Linux
 
 The driver follows the command reference in the Syscomp manual.
 
+<img width="700" alt="image" src="https://github.com/user-attachments/assets/48845ffd-bc2c-46f9-a4b0-ffd7df9616c5" />
+
 ## Terminals
 
 The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser. In text mode, the bottom edge of the plot says so.
