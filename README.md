@@ -6,7 +6,8 @@ It talks to the hardware through the `ftdi_sio` driver that ships with the Linux
 
 The driver follows the command reference in the Syscomp manual.
 
-<img width="700" alt="image" src="https://github.com/user-attachments/assets/48845ffd-bc2c-46f9-a4b0-ffd7df9616c5" />
+<img width="700" alt="image" src="https://github.com/user-attachments/assets/8e2f4f1e-ab6f-4a59-8b97-126f58192289" />
+
 
 ## Terminals
 
