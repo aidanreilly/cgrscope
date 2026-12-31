@@ -11,7 +11,7 @@ The driver follows the command reference in the Syscomp manual.
 
 ## Terminals
 
-The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser. In text mode, the bottom edge of the plot says so.
+The plots are drawn as real pixels in any terminal that supports the Kitty graphics protocol, for example Kitty or Ghostty. `cgrscope` asks the terminal at startup and falls back to dots made of text characters if it says no. The fallback works everywhere but looks much coarser.
 
 If the plots look dotted in a terminal that supports graphics, check that you're not running inside `tmux` or `screen`. You can also force either mode with `--graphics kitty` or `--graphics text`.
 
