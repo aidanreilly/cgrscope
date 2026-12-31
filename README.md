@@ -23,16 +23,16 @@ To install somewhere else, set `PREFIX`, for example `sudo env PREFIX=/usr/local
 
 ### From a release
 
-Download and unpack the latest Linux x86_64 build from the [releases page](https://github.com/aidanreilly/cgrscope/releases), then run the install script. For 0.0.5:
+Download and unpack the latest Linux x86_64 build from the [releases page](https://github.com/aidanreilly/cgrscope/releases), then run the install script. For 0.0.6:
 
 ```
-curl -LO https://github.com/aidanreilly/cgrscope/releases/download/0.0.5/cgrscope-0.0.5-x86_64-linux.tar.gz
-tar xzf cgrscope-0.0.5-x86_64-linux.tar.gz
-cd cgrscope-0.0.5-x86_64-linux
+curl -LO https://github.com/aidanreilly/cgrscope/releases/download/0.0.6/cgrscope-0.0.6-x86_64-linux.tar.gz
+tar xzf cgrscope-0.0.6-x86_64-linux.tar.gz
+cd cgrscope-0.0.6-x86_64-linux
 ./install.sh
 ```
 
-Each release also has a `.sha256` file. To check the download, put it next to the archive and run `sha256sum -c cgrscope-0.0.5-x86_64-linux.tar.gz.sha256`.
+Each release also has a `.sha256` file. To check the download, put it next to the archive and run `sha256sum -c cgrscope-0.0.6-x86_64-linux.tar.gz.sha256`.
 
 ### From source
 

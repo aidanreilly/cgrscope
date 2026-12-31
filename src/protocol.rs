@@ -104,7 +104,7 @@ pub fn word_cmd(prefix: &str, value: u16) -> String {
 
 #[derive(Debug, PartialEq)]
 pub enum Msg {
-    /// Capture finished; address of the oldest sample in the ring buffer.
+    /// Capture finished; address of the newest sample in the ring buffer.
     Address(u16),
     /// Raw 4096-byte ring buffer.
     Data(Vec<u8>),
@@ -147,10 +147,13 @@ pub fn parse(buf: &mut Vec<u8>) -> Option<Msg> {
 }
 
 /// Splits the ring buffer into channels A and B, oldest sample first.
+///
+/// `address` holds the newest sample, so the oldest is the one after it. A real CGR-101
+/// shows this: read from `address` itself, the first sample carries on from the last.
 pub fn unroll(data: &[u8], address: u16) -> [Vec<u16>; 2] {
     let mut out = [Vec::with_capacity(DEPTH), Vec::with_capacity(DEPTH)];
     for i in 0..DEPTH {
-        let p = ((address as usize + i) % DEPTH) * 4;
+        let p = ((address as usize + 1 + i) % DEPTH) * 4;
         out[0].push(u16::from_be_bytes([data[p], data[p + 1]]));
         out[1].push(u16::from_be_bytes([data[p + 2], data[p + 3]]));
     }
@@ -193,10 +196,13 @@ mod tests {
     }
 
     #[test]
-    fn unroll_starts_at_address() {
+    fn unroll_starts_after_the_newest_sample() {
+        // The reported address holds the newest sample, as captures from a real CGR-101 show.
         let mut d = vec![0u8; DEPTH * 4];
         d[40..44].copy_from_slice(&[1, 2, 3, 4]);
+        d[44..48].copy_from_slice(&[0, 9, 0, 8]);
         let [a, b] = unroll(&d, 10);
-        assert_eq!((a[0], b[0]), (258, 772));
+        assert_eq!((a[0], b[0]), (9, 8));
+        assert_eq!((a[DEPTH - 1], b[DEPTH - 1]), (258, 772));
     }
 }

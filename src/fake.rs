@@ -136,7 +136,8 @@ impl Fake {
         self.address = (self.seed >> 8) as usize % DEPTH;
         for i in 0..DEPTH {
             let t = trigger + (i as f64 - (DEPTH - self.post) as f64) * dt;
-            let p = (self.address + i) % DEPTH * 4;
+            // Like the real instrument, the reported address holds the newest sample.
+            let p = (self.address + 1 + i) % DEPTH * 4;
             for ch in 0..2 {
                 let v = self.raw(ch, t).to_be_bytes();
                 self.memory[p + ch * 2..p + ch * 2 + 2].copy_from_slice(&v);

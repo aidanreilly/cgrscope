@@ -335,6 +335,10 @@ mod tests {
         // The trace must rise through the trigger level at the trigger index.
         let i = f.trigger as usize;
         assert!(f.volts[0][i] <= 0.0 && f.volts[0][i + 1] >= 0.0);
+        // The first sample must carry on into the second, not jump in from the end of the capture.
+        for v in &f.volts {
+            assert!(((v[1] - v[0]) - (v[2] - v[1])).abs() < 0.5, "{:?}", &v[..3]);
+        }
     }
 
     #[test]
