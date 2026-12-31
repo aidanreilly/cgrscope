@@ -90,6 +90,17 @@ pub fn note(freq: f64) -> Option<(String, f64)> {
     Some((name, (midi - n) * 100.0))
 }
 
+/// The level that all but the largest 0.5% of samples stay within, ignoring sign.
+/// A few wild samples cannot move it, while a real change in level does.
+pub fn robust_peak(v: &[f32]) -> f32 {
+    let mut a: Vec<f32> = v.iter().map(|x| x.abs()).collect();
+    if a.is_empty() {
+        return 0.0;
+    }
+    let k = ((a.len() as f32 * 0.995).ceil() as usize).clamp(1, a.len()) - 1;
+    *a.select_nth_unstable_by(k, f32::total_cmp).1
+}
+
 /// Smooths the steps between ADC counts for drawing, and leaves real edges alone.
 /// Neighbors are averaged in pairs, and only when both are within a few counts.
 pub fn smooth(v: &[f32], step: f32) -> Vec<f32> {
@@ -182,6 +193,16 @@ mod tests {
         assert!(c.abs() < 0.01);
         assert_eq!(note(440.0).unwrap().0, "A4");
         assert_eq!(note(261.63).unwrap().0, "C4");
+    }
+
+    #[test]
+    fn robust_peak_ignores_a_few_wild_samples() {
+        let mut v = sine(5.3, 5.0, 0.0);
+        v[100] = -6.41;
+        v[700] = 6.1;
+        assert!((robust_peak(&v) - 5.0).abs() < 0.01, "{}", robust_peak(&v));
+        // A real change in level still moves it.
+        assert!((robust_peak(&sine(5.3, 7.0, 0.0)) - 7.0).abs() < 0.01);
     }
 
     #[test]

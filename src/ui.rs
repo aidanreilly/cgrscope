@@ -120,6 +120,8 @@ struct App {
     xy_gave_up: bool,
     /// Index into `XY_FULL`, and whether it was chosen by hand.
     xy_full: (usize, bool),
+    /// When the X-Y signal started fitting a smaller scale.
+    xy_small_since: Option<Instant>,
     /// Fit the first capture automatically.
     fit_next: bool,
     help: bool,
@@ -155,6 +157,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         xy_auto: true,
         xy_gave_up: false,
         xy_full: (7, false),
+        xy_small_since: None,
         fit_next: true,
         help: false,
         screen: None,
@@ -273,12 +276,10 @@ impl App {
 
     /// Picks the scale and timebase that show about one closed figure.
     fn follow_xy(&mut self, f: &Frame) {
-        let peak = (0..2).map(|c| self.measures[c].max.abs().max(self.measures[c].min.abs())).fold(0.0, f32::max) as f64;
-        let want = XY_FULL.iter().position(|v| *v >= peak * 1.05).unwrap_or(XY_FULL.len() - 1);
-        let (now, manual) = self.xy_full;
-        // Shrink only when well inside the smaller scale, so the figure does not flick between two sizes.
-        if !manual && (want > now || (want < now && peak * 1.15 < XY_FULL[want])) {
-            self.xy_full.0 = want;
+        // A stray sample or two must not resize the figure.
+        let peak = f.volts.iter().map(|v| dsp::robust_peak(v)).fold(0.0, f32::max) as f64;
+        if !self.xy_full.1 {
+            self.xy_full.0 = next_xy_scale(self.xy_full.0, peak, &mut self.xy_small_since, Instant::now());
         }
         if !self.xy_auto || f.settings.timebase != self.settings.timebase {
             return;
@@ -961,6 +962,27 @@ fn spectrum_points(frame: &Frame, c: usize) -> impl Iterator<Item = (f64, f64)> 
     s.into_iter().enumerate().skip(1).map(move |(i, d)| ((i as f64 * bin).log10(), (d as f64).max(DB[0])))
 }
 
+/// How long the X-Y signal has to keep fitting a smaller scale before the view shrinks to it.
+const XY_SHRINK_HOLD: Duration = Duration::from_secs(1);
+
+/// The X-Y scale for a new capture, as an index into `XY_FULL`. It grows at once when the
+/// signal gets bigger, and shrinks only after the signal has fitted well inside a smaller
+/// scale for `XY_SHRINK_HOLD`, so the figure does not flick between two sizes.
+fn next_xy_scale(now: usize, peak: f64, small_since: &mut Option<Instant>, at: Instant) -> usize {
+    let want = XY_FULL.iter().position(|v| *v >= peak * 1.05).unwrap_or(XY_FULL.len() - 1);
+    if want >= now || peak * 1.15 >= XY_FULL[want] {
+        *small_since = None;
+        return want.max(now);
+    }
+    let since = *small_since.get_or_insert(at);
+    if at.duration_since(since) >= XY_SHRINK_HOLD {
+        *small_since = None;
+        want
+    } else {
+        now
+    }
+}
+
 /// How long the two inputs take to trace one closed figure.
 fn figure_seconds(m: &[Measure; 2]) -> f64 {
     match (m[0].freq, m[1].freq) {
@@ -1055,4 +1077,41 @@ fn si(v: f64, unit: &str) -> String {
     };
     let text = format!("{:.1}", v / scale);
     format!("{} {prefix}{unit}", text.trim_end_matches(".0"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIX: usize = 7;
+    const EIGHT: usize = 8;
+
+    #[test]
+    fn xy_scale_grows_at_once() {
+        assert_eq!(XY_FULL[SIX], 6.0);
+        assert_eq!(XY_FULL[EIGHT], 8.0);
+        let mut since = None;
+        assert_eq!(next_xy_scale(SIX, 7.0, &mut since, Instant::now()), EIGHT);
+    }
+
+    #[test]
+    fn xy_scale_shrinks_only_after_the_hold() {
+        let (t, mut since) = (Instant::now(), None);
+        let at = |ms| t + Duration::from_millis(ms);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(0)), EIGHT);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(600)), EIGHT);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(1000)), SIX);
+    }
+
+    #[test]
+    fn xy_scale_hold_restarts_when_the_signal_grows_again() {
+        let (t, mut since) = (Instant::now(), None);
+        let at = |ms| t + Duration::from_millis(ms);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(0)), EIGHT);
+        // Too close to the smaller scale to count as fitting it.
+        assert_eq!(next_xy_scale(EIGHT, 5.5, &mut since, at(500)), EIGHT);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(800)), EIGHT);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(1300)), EIGHT);
+        assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(1800)), SIX);
+    }
 }
