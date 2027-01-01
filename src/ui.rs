@@ -37,7 +37,16 @@ const PEAK_HOLD: Duration = Duration::from_secs(1);
 const MOVING_PIXELS: f32 = 1.2e6;
 /// Time between redraws.
 const REDRAW: Duration = Duration::from_millis(33);
-const PERSIST: [usize; 5] = [1, 3, 8, 20, 60];
+/// How long a capture glows after it arrives, the choices `p` steps through.
+const GLOW: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// Most captures kept, whatever the glow time.
+const KEPT: usize = 100;
 /// Full-scale choices for the X-Y view, in volts from the centre.
 const XY_FULL: [f64; 12] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 25.0];
 /// Level meters run from minus this to plus this.
@@ -230,13 +239,15 @@ struct App {
     channel: usize,
     /// Vertical trace positions, in divisions.
     position: [f64; 2],
-    /// Index into `PERSIST` for the X-Y view, and for the others.
+    /// Index into `GLOW` for the X-Y view, and for the others.
     persist: [usize; 2],
     hidden: [bool; 2],
     running: bool,
     /// Set while a single shot is armed. Holds the auto setting to put back afterwards.
     single: Option<bool>,
     frames: VecDeque<Frame>,
+    /// When each of `frames` arrived.
+    arrived: VecDeque<Instant>,
     measures: [Measure; 2],
     status: Option<(String, Instant)>,
     lost: Option<String>,
@@ -281,6 +292,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         running: true,
         single: None,
         frames: VecDeque::new(),
+        arrived: VecDeque::new(),
         measures: Default::default(),
         status: None,
         lost: None,
@@ -435,8 +447,10 @@ impl App {
             self.fps = if self.fps == 0.0 { inst } else { self.fps * 0.8 + inst * 0.2 };
         }
         self.frames.push_back(f);
-        while self.frames.len() > PERSIST[PERSIST.len() - 1] {
+        self.arrived.push_back(now);
+        while self.frames.len() > KEPT || (self.frames.len() > 1 && now - self.arrived[0] > GLOW[GLOW.len() - 1]) {
             self.frames.pop_front();
+            self.arrived.pop_front();
         }
         if self.single.is_some() {
             self.end_single();
@@ -489,6 +503,7 @@ impl App {
         self.running = true;
         self.last_frame = None;
         self.frames.clear();
+        self.arrived.clear();
         self.measures = Default::default();
     }
 
@@ -752,7 +767,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 let p = &mut self.persist[(self.view != View::Xy) as usize];
-                *p = (*p + 1) % PERSIST.len();
+                *p = (*p + 1) % GLOW.len();
             },
             KeyCode::Char('f') => self.fit(),
             KeyCode::Char('w') => match self.save() {
@@ -866,8 +881,8 @@ impl App {
             (_, View::Response) => "? hide keys  tab view  z full screen  enter start or stop sweep  ←→ range  x clear  g generator  w save  q quit",
             (false, _) => "? keys  tab view  z full  g generator  f fit  s single  space stop  q quit",
             (_, View::Tuner) => "? hide keys  tab view  z full screen  a/b channel  ↑↓ volts  enter record octave  x clear  space stop  w save table  q quit",
-            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  p persist  g generator  space stop  w save  q quit",
-            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p persist  g generator  space stop  w save  q quit",
+            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  p glow  g generator  space stop  w save  q quit",
+            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p glow  g generator  space stop  w save  q quit",
         };
         // Non-breaking spaces keep each key beside its label when the line wraps.
         let keys = keys.replace("  ", "\n").replace(' ', "\u{a0}").replace('\n', "  ");
@@ -1116,7 +1131,7 @@ impl App {
                 }
             )
             .into(),
-            format!("  persist {}", PERSIST[self.persist[(self.view != View::Xy) as usize]]).into(),
+            format!("  glow {} s", glow_text(self.glow())).into(),
         ];
         if self.sweep.is_some() {
             spans.push("  gen sweep".yellow());
@@ -1181,13 +1196,28 @@ impl App {
     }
 
     /// Recent frames, oldest first, each with a brightness.
-    fn history(&self) -> impl Iterator<Item = (&Frame, f32)> {
-        let n = PERSIST[self.persist[(self.view != View::Xy) as usize]].min(self.frames.len());
-        self.frames.iter().skip(self.frames.len() - n).enumerate().map(move |(i, f)| {
-            let age = (n - 1 - i) as f32 / n as f32;
-            (f, (1.0 - age).powi(2).max(0.12))
-        })
+    /// How long a capture glows in the current view.
+    fn glow(&self) -> Duration {
+        GLOW[self.persist[(self.view != View::Xy) as usize]]
     }
+
+    /// Recent frames, oldest first, each with a brightness from its age.
+    fn history(&self) -> impl Iterator<Item = (&Frame, f32)> {
+        let (now, glow, last) = (Instant::now(), self.glow(), self.frames.len().saturating_sub(1));
+        self.frames
+            .iter()
+            .zip(&self.arrived)
+            .enumerate()
+            .map(move |(i, (f, &t))| (f, history_level(i == last, now - t, glow)))
+            .filter(|&(_, level)| level > 0.0)
+    }
+
+    /// Whether an older capture is still fading, so the picture changes without new data.
+    fn fading(&self) -> bool {
+        let (now, glow) = (Instant::now(), self.glow());
+        self.arrived.iter().rev().skip(1).any(|&t| now - t < glow)
+    }
+
 
     fn draw_time(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
         let inner = if self.screen.is_some() {
@@ -1680,6 +1710,23 @@ impl Dial {
 
 /// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
 /// down to a faint outline of the whole figure.
+/// Brightness of a capture `age` old: full on arrival, easing to nothing at `glow`.
+fn glow_level(age: Duration, glow: Duration) -> f32 {
+    let t = (age.as_secs_f32() / glow.as_secs_f32()).min(1.0);
+    (1.0 - t).powi(2)
+}
+
+/// Like `glow_level`, but the newest capture stays lit until another replaces it.
+fn history_level(newest: bool, age: Duration, glow: Duration) -> f32 {
+    if newest { 1.0 } else { glow_level(age, glow) }
+}
+
+/// A glow time for the status line: 0.2, 0.5, 1, 2 or 5.
+fn glow_text(d: Duration) -> String {
+    let s = d.as_secs_f32();
+    if s < 1.0 { format!("{s:.1}") } else { format!("{s:.0}") }
+}
+
 fn beam_level(i: usize, n: usize, head: f64) -> f32 {
     let behind = (head - i as f64 / n.max(1) as f64).rem_euclid(1.0);
     ((1.0 - behind / 0.7).max(0.0).powi(2) as f32).max(0.1)
@@ -1951,5 +1998,27 @@ mod tests {
         assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(800)), EIGHT);
         assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(1300)), EIGHT);
         assert_eq!(next_xy_scale(EIGHT, 5.0, &mut since, at(1800)), SIX);
+    }
+
+    #[test]
+    fn a_new_capture_is_bright_and_fades_to_nothing_at_the_glow_time() {
+        let g = Duration::from_secs(1);
+        assert_eq!(glow_level(Duration::ZERO, g), 1.0);
+        let mid = glow_level(Duration::from_millis(500), g);
+        assert!(mid > 0.0 && mid < 1.0);
+        assert!(glow_level(Duration::from_millis(900), g) < mid);
+        assert_eq!(glow_level(g, g), 0.0);
+        assert_eq!(glow_level(Duration::from_secs(3), g), 0.0);
+    }
+
+    #[test]
+    fn glow_steps_match_the_design() {
+        assert_eq!(GLOW.map(|d| d.as_millis()), [200, 500, 1000, 2000, 5000]);
+    }
+
+    #[test]
+    fn the_newest_capture_never_fades() {
+        assert_eq!(history_level(true, Duration::from_secs(10), GLOW[0]), 1.0);
+        assert_eq!(history_level(false, Duration::from_secs(10), GLOW[0]), 0.0);
     }
 }
