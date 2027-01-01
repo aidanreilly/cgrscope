@@ -318,6 +318,7 @@ impl App {
     fn event_loop(&mut self, term: &mut ratatui::DefaultTerminal, ctl: &Sender<Control>, rx: &Receiver<Update>) -> Result<()> {
         let mut dirty = true;
         let mut ticked = Instant::now();
+        let mut painted = Rect::default();
         loop {
             let begun = Instant::now();
             let (before, was_running, was_generator, was_sweep) = (self.settings.clone(), self.running, self.generator, self.sweep);
@@ -352,6 +353,19 @@ impl App {
             };
             let mut area = Rect::default();
             term.draw(|f| area = self.draw(f))?;
+            // The text cells under the picture stay blank, so ratatui never rewrites them. When
+            // the picture moves, wipe the screen, in case the terminal shifted old text under it.
+            if self.screen.is_some() && area != std::mem::replace(&mut painted, area) {
+                // Terminal::clear asks where the cursor is and waits, so clear by hand. Two
+                // swaps leave ratatui's record of the screen blank, so it redraws every cell.
+                let mut out = std::io::stdout();
+                out.write_all(b"\x1b[2J")?;
+                out.flush()?;
+                term.swap_buffers();
+                term.swap_buffers();
+                term.draw(|f| area = self.draw(f))?;
+                dirty = true;
+            }
             if dirty {
                 self.paint(area)?;
                 dirty = false;
