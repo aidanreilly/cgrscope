@@ -985,7 +985,10 @@ impl App {
             r.flush(COLORS[c]);
             for (frame, level) in self.history() {
                 let pts: Vec<_> = self.time_points(frame, c).map(at).collect();
-                r.polyline(&pts, pen, level);
+                for p in pts.windows(2) {
+                    let length = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
+                    r.line(p[0], p[1], pen, level * speed_level(length, pen));
+                }
             }
             r.flush(COLORS[c]);
         }
@@ -1711,6 +1714,13 @@ impl Dial {
 /// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
 /// down to a faint outline of the whole figure.
 /// Brightness of a capture `age` old: full on arrival, easing to nothing at `glow`.
+/// Brightness of a trace segment `len_px` long, like a beam that is dimmer where it moves fast.
+/// Fast edges never drop below 0.35, so they stay visible.
+fn speed_level(len_px: f32, pen: f32) -> f32 {
+    let slow = 2.0 * pen;
+    if len_px <= slow { 1.0 } else { (slow / len_px).powf(0.25).max(0.35) }
+}
+
 fn glow_level(age: Duration, glow: Duration) -> f32 {
     let t = (age.as_secs_f32() / glow.as_secs_f32()).min(1.0);
     (1.0 - t).powi(2)
@@ -2020,5 +2030,15 @@ mod tests {
     fn the_newest_capture_never_fades() {
         assert_eq!(history_level(true, Duration::from_secs(10), GLOW[0]), 1.0);
         assert_eq!(history_level(false, Duration::from_secs(10), GLOW[0]), 0.0);
+    }
+
+    #[test]
+    fn slow_segments_are_bright_and_fast_ones_dim_but_visible() {
+        let pen = 1.0;
+        assert_eq!(speed_level(0.0, pen), 1.0);
+        assert_eq!(speed_level(pen * 2.0, pen), 1.0);
+        let fast = speed_level(500.0, pen);
+        assert!(fast >= 0.35 && fast < 0.5);
+        assert!(speed_level(20.0, pen) > fast);
     }
 }
