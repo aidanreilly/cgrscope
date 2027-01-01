@@ -37,6 +37,30 @@ const PEAK_HOLD: Duration = Duration::from_secs(1);
 const MOVING_PIXELS: f32 = 1.2e6;
 /// Time between redraws.
 const REDRAW: Duration = Duration::from_millis(33);
+/// Shortest time between repaints while a capture fades, for 60 frames a second.
+const FAST: Duration = Duration::from_millis(16);
+/// Longest time between repaints while fading, however slow the terminal is.
+const SLOW_FLOOR: Duration = Duration::from_millis(250);
+
+/// Sets how often fading pictures are repainted, slowing down when the terminal can't keep up.
+struct Pacer {
+    period: Duration,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        Pacer { period: FAST }
+    }
+
+    /// Learns from how long the last paint took, including sending it to the terminal.
+    fn after_paint(&mut self, took: Duration) {
+        self.period = if took > self.period.mul_f32(0.8) {
+            took.mul_f32(1.25).min(SLOW_FLOOR)
+        } else {
+            self.period.mul_f32(0.95).max(FAST)
+        };
+    }
+}
 /// How long a capture glows after it arrives, the choices `p` steps through.
 const GLOW: [Duration; 5] = [
     Duration::from_millis(200),
@@ -331,6 +355,8 @@ impl App {
         let mut dirty = true;
         let mut ticked = Instant::now();
         let mut painted = Rect::default();
+        let mut pacer = Pacer::new();
+        let mut last_paint = Instant::now();
         loop {
             let begun = Instant::now();
             let (before, was_running, was_generator, was_sweep) = (self.settings.clone(), self.running, self.generator, self.sweep);
@@ -358,11 +384,13 @@ impl App {
             for n in &mut self.needles {
                 swung |= n.step(seconds);
             }
+            let glowing = self.screen.is_some() && matches!(self.view, View::Time | View::Xy) && self.fading();
             dirty |= match self.view {
                 View::Meters => swung,
                 View::Xy => self.beam && !self.frames.is_empty(),
                 _ => false,
             };
+            dirty |= glowing && last_paint.elapsed() >= pacer.period;
             let mut area = Rect::default();
             term.draw(|f| area = self.draw(f))?;
             // The text cells under the picture stay blank, so ratatui never rewrites them. When
@@ -379,10 +407,16 @@ impl App {
                 dirty = true;
             }
             if dirty {
+                let started = Instant::now();
                 self.paint(area)?;
+                if glowing {
+                    pacer.after_paint(started.elapsed());
+                }
+                last_paint = started;
                 dirty = false;
             }
-            if event::poll(REDRAW.saturating_sub(begun.elapsed()).max(Duration::from_millis(1)))? {
+            let period = if glowing { pacer.period } else { REDRAW };
+            if event::poll(period.saturating_sub(begun.elapsed()).max(Duration::from_millis(1)))? {
                 let event = event::read()?;
                 // A key or a resize can both change the picture.
                 dirty = true;
@@ -1206,19 +1240,14 @@ impl App {
 
     /// Recent frames, oldest first, each with a brightness from its age.
     fn history(&self) -> impl Iterator<Item = (&Frame, f32)> {
-        let (now, glow, last) = (Instant::now(), self.glow(), self.frames.len().saturating_sub(1));
-        self.frames
-            .iter()
-            .zip(&self.arrived)
-            .enumerate()
-            .map(move |(i, (f, &t))| (f, history_level(i == last, now - t, glow)))
-            .filter(|&(_, level)| level > 0.0)
+        let levels = glow_levels(&self.arrived, Instant::now(), self.glow());
+        self.frames.iter().zip(levels).filter(|&(_, level)| level > 0.0)
     }
 
     /// Whether an older capture is still fading, so the picture changes without new data.
     fn fading(&self) -> bool {
         let (now, glow) = (Instant::now(), self.glow());
-        self.arrived.iter().rev().skip(1).any(|&t| now - t < glow)
+        self.arrived.iter().skip(1).any(|&t| now - t < glow)
     }
 
 
@@ -1731,6 +1760,15 @@ fn history_level(newest: bool, age: Duration, glow: Duration) -> f32 {
     if newest { 1.0 } else { glow_level(age, glow) }
 }
 
+/// Brightness of each capture, oldest first. A capture starts fading when the next one
+/// replaces it, so nothing jumps, and the newest stays lit.
+fn glow_levels(arrived: &VecDeque<Instant>, now: Instant, glow: Duration) -> Vec<f32> {
+    let last = arrived.len().saturating_sub(1);
+    (0..arrived.len())
+        .map(|i| if i == last { 1.0 } else { history_level(false, now.saturating_duration_since(arrived[i + 1]), glow) })
+        .collect()
+}
+
 /// A glow time for the status line: 0.2, 0.5, 1, 2 or 5.
 fn glow_text(d: Duration) -> String {
     let s = d.as_secs_f32();
@@ -2040,5 +2078,36 @@ mod tests {
         let fast = speed_level(500.0, pen);
         assert!(fast >= 0.35 && fast < 0.5);
         assert!(speed_level(20.0, pen) > fast);
+    }
+
+    #[test]
+    fn the_pacer_backs_off_when_paints_are_slow_and_recovers() {
+        let mut p = Pacer::new();
+        assert_eq!(p.period, FAST);
+        for _ in 0..50 {
+            p.after_paint(Duration::from_millis(40));
+        }
+        assert!(p.period >= Duration::from_millis(40) && p.period <= SLOW_FLOOR);
+        for _ in 0..50 {
+            p.after_paint(Duration::from_secs(1));
+        }
+        assert_eq!(p.period, SLOW_FLOOR);
+        for _ in 0..200 {
+            p.after_paint(Duration::from_millis(2));
+        }
+        assert_eq!(p.period, FAST);
+    }
+
+    #[test]
+    fn a_capture_starts_fading_when_the_next_one_replaces_it() {
+        let t0 = Instant::now();
+        let arrived: VecDeque<_> = [t0, t0 + Duration::from_millis(180)].into();
+        let glow = GLOW[1];
+        // Just after the second capture lands, the first is still at full brightness.
+        assert_eq!(glow_levels(&arrived, t0 + Duration::from_millis(180), glow), [1.0, 1.0]);
+        let later = glow_levels(&arrived, t0 + Duration::from_millis(430), glow);
+        assert!(later[0] > 0.0 && later[0] < 1.0);
+        assert_eq!(later[1], 1.0);
+        assert_eq!(glow_levels(&arrived, t0 + Duration::from_secs(5), glow), [0.0, 1.0]);
     }
 }
