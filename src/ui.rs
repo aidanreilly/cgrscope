@@ -2,9 +2,12 @@
 
 use crate::device::{Device, Frame, Settings, TIMEBASES, TRIGGER_POS, VDIVS};
 use crate::dsp::{self, Measure};
+use crate::generator::{Generator, Wave, MAX_HZ, MAX_VPP, MIN_HZ};
 use crate::gfx::{self, Raster, Rgb};
 use crate::protocol::{sample_rate, Source, DEPTH};
+use crate::response::{self, Plan, Point};
 use crate::tuner::{self, Tuner};
+use crate::vu::{self, Needle};
 use crate::Graphics;
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -23,6 +26,17 @@ const COLORS: [Rgb; 2] = [(255, 200, 60), (80, 200, 255)];
 const XY_COLOR: Rgb = (90, 255, 140);
 const GRID_COLOR: Rgb = (52, 60, 72);
 const AXIS_COLOR: Rgb = (96, 108, 126);
+const RED: Rgb = (255, 80, 70);
+const PHASE_COLOR: Rgb = (200, 150, 255);
+const SPOT_COLOR: Rgb = (225, 255, 235);
+/// How long the moving beam takes to go round the figure once.
+const LAP: Duration = Duration::from_millis(1500);
+/// How long the peak lamp stays lit.
+const PEAK_HOLD: Duration = Duration::from_secs(1);
+/// Moving pictures are drawn with at most this many pixels, so that they stay smooth.
+const MOVING_PIXELS: f32 = 1.2e6;
+/// Time between redraws.
+const REDRAW: Duration = Duration::from_millis(33);
 const PERSIST: [usize; 5] = [1, 3, 8, 20, 60];
 /// Full-scale choices for the X-Y view, in volts from the centre.
 const XY_FULL: [f64; 12] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 25.0];
@@ -34,61 +48,118 @@ const SEARCH: [usize; 2] = [13, 17];
 enum Control {
     Set(Settings),
     Run(bool),
+    Generate(Generator),
+    /// Starts a frequency sweep, or stops the one in progress.
+    Sweep(Option<Plan>),
     Quit,
 }
 
 enum Update {
     Frame(Frame),
+    /// A result from the sweep with this id.
+    Point(u32, Point),
+    /// The sweep with this id ended, with the reason if it failed.
+    Swept(u32, Option<String>),
     Error(String),
     Lost(String),
 }
 
+/// What the interface has asked the worker to do.
+struct Wanted {
+    settings: Settings,
+    running: bool,
+    /// Nothing is sent to the generator until it is first used.
+    generator: Option<Generator>,
+    /// The sweep, the next point to measure, and the input ranges to measure it with.
+    sweep: Option<(Plan, usize, [usize; 2])>,
+    quit: bool,
+}
+
+impl Wanted {
+    /// Takes in new requests. Returns true if any of them should cut a capture short.
+    fn poll(&mut self, rx: &Receiver<Control>) -> bool {
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(Control::Set(s)) => {
+                    changed |= self.settings != s && self.sweep.is_none();
+                    self.settings = s;
+                }
+                Ok(Control::Run(r)) => {
+                    changed |= self.running != r && self.sweep.is_none();
+                    self.running = r;
+                }
+                Ok(Control::Generate(g)) => {
+                    changed |= self.generator != Some(g) && self.sweep.is_none();
+                    self.generator = Some(g);
+                }
+                Ok(Control::Sweep(plan)) => {
+                    changed |= plan.is_some() || self.sweep.is_some();
+                    self.sweep = plan.map(|p| (p, 0, response::START));
+                    // The sweep plays the generator, so it has to be put back afterwards.
+                    self.generator.get_or_insert_with(Generator::default);
+                }
+                Ok(Control::Quit) | Err(TryRecvError::Disconnected) => {
+                    self.quit = true;
+                    return true;
+                }
+                Err(TryRecvError::Empty) => return changed,
+            }
+        }
+    }
+}
+
+/// Does one piece of work, and returns what there is to report.
+fn work(dev: &mut Device, want: &mut Wanted, rx: &Receiver<Control>) -> Result<Vec<Update>> {
+    if let Some((plan, i, mut vdiv)) = want.sweep {
+        let Some((heard, point, frame)) = response::measure(dev, &plan, i, &mut vdiv, &mut || want.poll(rx))? else {
+            return Ok(Vec::new());
+        };
+        // Settings can change without ending the sweep, but a new sweep starts from its own beginning.
+        if want.sweep.is_none_or(|s| s.0.id != plan.id) {
+            return Ok(Vec::new());
+        }
+        if heard < plan.vpp / 2.0 * 0.2 {
+            want.sweep = None;
+            let why = "input A can't hear the generator, so the sweep stopped";
+            return Ok(vec![Update::Frame(frame), Update::Swept(plan.id, Some(why.into()))]);
+        }
+        let mut out = vec![Update::Frame(frame), Update::Point(plan.id, point)];
+        want.sweep = (i + 1 < plan.len()).then_some((plan, i + 1, vdiv));
+        if want.sweep.is_none() {
+            out.push(Update::Swept(plan.id, None));
+        }
+        return Ok(out);
+    }
+    if let Some(g) = want.generator {
+        dev.generate(&g)?;
+    }
+    if !want.running {
+        std::thread::sleep(Duration::from_millis(20));
+        return Ok(Vec::new());
+    }
+    let current = want.settings.clone();
+    Ok(dev.capture(&current, &mut || want.poll(rx))?.map(Update::Frame).into_iter().collect())
+}
+
 fn worker(mut dev: Device, rx: Receiver<Control>, tx: Sender<Update>) {
-    let mut settings = Settings::default();
-    let mut running = true;
+    let mut want = Wanted { settings: Settings::default(), running: true, generator: None, sweep: None, quit: false };
     let mut failures = 0;
     loop {
-        // Returns true when something changed, or the interface has gone away.
-        let mut quit = false;
-        let mut poll = |settings: &mut Settings, running: &mut bool| {
-            let mut changed = false;
-            loop {
-                match rx.try_recv() {
-                    Ok(Control::Set(s)) => {
-                        changed |= *settings != s;
-                        *settings = s;
-                    }
-                    Ok(Control::Run(r)) => {
-                        changed |= *running != r;
-                        *running = r;
-                    }
-                    Ok(Control::Quit) | Err(TryRecvError::Disconnected) => {
-                        quit = true;
-                        return true;
-                    }
-                    Err(TryRecvError::Empty) => return changed,
-                }
-            }
-        };
-        poll(&mut settings, &mut running);
-        let current = settings.clone();
-        let result = if running {
-            dev.capture(&current, &mut || poll(&mut settings, &mut running))
-        } else {
-            std::thread::sleep(Duration::from_millis(20));
-            Ok(None)
-        };
-        if quit {
-            return;
+        want.poll(&rx);
+        let result = if want.quit { Ok(Vec::new()) } else { work(&mut dev, &mut want, &rx) };
+        if want.quit {
+            break;
         }
         match result {
-            Ok(Some(f)) => {
-                failures = 0;
-                if tx.send(Update::Frame(f)).is_err() {
-                    return;
+            Ok(updates) => {
+                if !updates.is_empty() {
+                    failures = 0;
+                }
+                if updates.into_iter().any(|u| tx.send(u).is_err()) {
+                    break;
                 }
             }
-            Ok(None) => {}
             Err(e) => {
                 failures += 1;
                 if failures >= 5 || dev.resync().is_err() {
@@ -99,6 +170,10 @@ fn worker(mut dev: Device, rx: Receiver<Control>, tx: Sender<Update>) {
             }
         }
     }
+    // The generator would otherwise keep playing after the program ends.
+    if want.generator.is_some() {
+        let _ = dev.silence();
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -107,6 +182,8 @@ pub enum View {
     Xy,
     Spectrum,
     Tuner,
+    Meters,
+    Response,
 }
 
 struct App {
@@ -125,6 +202,27 @@ struct App {
     /// Fit the first capture automatically.
     fit_next: bool,
     help: bool,
+    /// Give the whole window to the picture.
+    full: bool,
+    /// X-Y draws a spot moving round the figure.
+    beam: bool,
+    /// X-Y plots the selected input against itself.
+    solo: bool,
+    started: Instant,
+    generator: Generator,
+    /// The generator panel is open and takes the keys.
+    generator_open: bool,
+    /// A frequency being typed into the generator panel.
+    typed: String,
+    sweep: Option<Plan>,
+    sweeps: u32,
+    /// Index into `response::SPANS`.
+    span: usize,
+    /// The latest sweep, and the one before it to compare with.
+    response: [Vec<Point>; 2],
+    needles: [Needle; 2],
+    /// When each input last went over the top.
+    peaked: [Option<Instant>; 2],
     /// Pixel output, when the terminal supports it.
     screen: Option<gfx::Screen>,
     tuner: Tuner,
@@ -160,6 +258,19 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         xy_small_since: None,
         fit_next: true,
         help: false,
+        full: false,
+        beam: false,
+        solo: false,
+        started: Instant::now(),
+        generator: Generator::default(),
+        generator_open: false,
+        typed: String::new(),
+        sweep: None,
+        sweeps: 0,
+        span: 0,
+        response: Default::default(),
+        needles: Default::default(),
+        peaked: [None; 2],
         screen: None,
         tuner: Tuner::default(),
         view: View::Time,
@@ -195,23 +306,46 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
 impl App {
     fn event_loop(&mut self, term: &mut ratatui::DefaultTerminal, ctl: &Sender<Control>, rx: &Receiver<Update>) -> Result<()> {
         let mut dirty = true;
+        let mut ticked = Instant::now();
         loop {
-            let (before, was_running) = (self.settings.clone(), self.running);
+            let begun = Instant::now();
+            let (before, was_running, was_generator, was_sweep) = (self.settings.clone(), self.running, self.generator, self.sweep);
             while let Ok(u) = rx.try_recv() {
                 dirty = true;
                 match u {
                     Update::Frame(f) => self.push(f),
+                    Update::Point(id, p) => {
+                        if self.sweep.is_some_and(|s| s.id == id) {
+                            self.response[0].push(p);
+                        }
+                    }
+                    Update::Swept(id, failed) => {
+                        if self.sweep.is_some_and(|s| s.id == id) {
+                            self.sweep = None;
+                            self.say(failed.unwrap_or("sweep finished".into()));
+                        }
+                    }
                     Update::Error(e) => self.say(e),
                     Update::Lost(e) => self.lost = Some(e),
                 }
             }
+            let seconds = begun.duration_since(std::mem::replace(&mut ticked, begun)).as_secs_f64();
+            let mut swung = false;
+            for n in &mut self.needles {
+                swung |= n.step(seconds);
+            }
+            dirty |= match self.view {
+                View::Meters => swung,
+                View::Xy => self.beam && !self.frames.is_empty(),
+                _ => false,
+            };
             let mut area = Rect::default();
             term.draw(|f| area = self.draw(f))?;
             if dirty {
                 self.paint(area)?;
                 dirty = false;
             }
-            if event::poll(Duration::from_millis(33))? {
+            if event::poll(REDRAW.saturating_sub(begun.elapsed()).max(Duration::from_millis(1)))? {
                 let event = event::read()?;
                 // A key or a resize can both change the picture.
                 dirty = true;
@@ -227,6 +361,12 @@ impl App {
             }
             if self.settings != before {
                 let _ = ctl.send(Control::Set(self.settings.clone()));
+            }
+            if self.generator != was_generator {
+                let _ = ctl.send(Control::Generate(self.generator));
+            }
+            if self.sweep != was_sweep {
+                let _ = ctl.send(Control::Sweep(self.sweep));
             }
             if self.running != was_running {
                 let _ = ctl.send(Control::Run(self.running));
@@ -245,6 +385,13 @@ impl App {
         let rate = f.settings.rate();
         let s = &f.settings;
         self.measures = [0, 1].map(|c| dsp::measure(&f.volts[c], rate, s.range(c).step()));
+        for c in 0..2 {
+            let v = &f.volts[c];
+            self.needles[c].target = vu::loudness(v, self.measures[c].mean.unwrap_or_else(|| v.iter().sum::<f32>() / v.len() as f32));
+            if over(&self.measures[c], f.clipped[c]) {
+                self.peaked[c] = Some(Instant::now());
+            }
+        }
         if self.view == View::Tuner && f.settings.timebase == self.settings.timebase && f.settings.source == self.settings.source {
             let m = self.measures[self.channel];
             self.settings.timebase = self.tuner.push(m.freq, f.settings.timebase);
@@ -277,7 +424,8 @@ impl App {
     /// Picks the scale and timebase that show about one closed figure.
     fn follow_xy(&mut self, f: &Frame) {
         // A stray sample or two must not resize the figure.
-        let peak = f.volts.iter().map(|v| dsp::robust_peak(v)).fold(0.0, f32::max) as f64;
+        let used = if self.solo { self.channel..self.channel + 1 } else { 0..2 };
+        let peak = f.volts[used.clone()].iter().map(|v| dsp::robust_peak(v)).fold(0.0, f32::max) as f64;
         if !self.xy_full.1 {
             self.xy_full.0 = next_xy_scale(self.xy_full.0, peak, &mut self.xy_small_since, Instant::now());
         }
@@ -285,8 +433,8 @@ impl App {
             return;
         }
         let tb = self.settings.timebase;
-        let freqs: Vec<f64> = self.measures.iter().filter_map(|m| m.freq).collect();
-        if freqs.len() == 2 {
+        let freqs: Vec<f64> = self.measures[used.clone()].iter().filter_map(|m| m.freq).collect();
+        if freqs.len() == used.len() {
             self.xy_gave_up = false;
         } else if !self.xy_gave_up {
             // Too fast a timebase hides a pitch, so step down until both show up.
@@ -298,7 +446,7 @@ impl App {
         }
         // Two cycles of the slower input must fit, or its pitch cannot be measured.
         let slowest = freqs.iter().copied().fold(f64::INFINITY, f64::min);
-        let need = if slowest.is_finite() { figure_seconds(&self.measures).max(2.3 / slowest) * 1.1 } else { 0.025 };
+        let need = if slowest.is_finite() { self.figure_seconds().max(2.3 / slowest) * 1.1 } else { 0.025 };
         let long_enough = |t: usize| DEPTH as f64 / sample_rate(TIMEBASES[t].1) >= need;
         let best = (0..TIMEBASES.len()).find(|&t| long_enough(t)).unwrap_or(SEARCH[1]);
         // Move one step faster only with room to spare, which stops it from hunting.
@@ -326,6 +474,7 @@ impl App {
     }
 
     fn show(&mut self, view: View) {
+        self.sweep = None;
         match self.before.take() {
             // The tuner changes the trigger as well as the timebase.
             Some((View::Tuner, old)) => self.settings = Settings { vdiv: self.settings.vdiv, ..old },
@@ -342,6 +491,10 @@ impl App {
                 self.settings.source = if self.channel == 0 { Source::A } else { Source::B };
                 self.settings.falling = false;
                 self.settings.auto = true;
+            }
+            View::Response => {
+                self.end_single();
+                self.running = true;
             }
             View::Xy => {
                 self.before = Some((view, self.settings.clone()));
@@ -385,6 +538,15 @@ impl App {
                 self.xy_gave_up = false;
             }
             KeyCode::Char('h' | 'j' | 'k') => {}
+            KeyCode::Char('v') => self.beam = !self.beam,
+            KeyCode::Char('d') => {
+                self.solo = !self.solo;
+                self.xy_gave_up = false;
+            }
+            KeyCode::Char('a' | 'b') => {
+                self.xy_gave_up = false;
+                return false;
+            }
             KeyCode::Left | KeyCode::Right => {
                 self.xy_auto = false;
                 return false;
@@ -394,12 +556,108 @@ impl App {
         true
     }
 
+    /// Handles keys in the generator panel. Returns false to fall through.
+    fn generator_key(&mut self, code: KeyCode) -> bool {
+        let g = &mut self.generator;
+        let tune = |hz: f64| hz.clamp(MIN_HZ, MAX_HZ);
+        match code {
+            KeyCode::Char(c) if c.is_ascii_digit() || (c == '.' && !self.typed.contains('.')) => {
+                if self.typed.len() < 9 {
+                    self.typed.push(c);
+                }
+                return true;
+            }
+            KeyCode::Char('k') | KeyCode::Enter if !self.typed.is_empty() => {
+                let scale = if code == KeyCode::Enter { 1.0 } else { 1000.0 };
+                if let Ok(hz) = self.typed.parse::<f64>() {
+                    g.hz = tune(hz * scale);
+                }
+                self.typed.clear();
+                return true;
+            }
+            KeyCode::Backspace => {
+                self.typed.pop();
+                return true;
+            }
+            KeyCode::Esc if !self.typed.is_empty() => {
+                self.typed.clear();
+                return true;
+            }
+            KeyCode::Char('g') | KeyCode::Esc | KeyCode::Enter => self.generator_open = false,
+            KeyCode::Char(' ') => g.on = !g.on,
+            KeyCode::Char('w') => g.wave = g.wave.next(),
+            KeyCode::Left => g.hz = tune(g.hz / 2f64.powf(1.0 / 12.0)),
+            KeyCode::Right => g.hz = tune(g.hz * 2f64.powf(1.0 / 12.0)),
+            KeyCode::Char('[') => g.hz = tune(g.hz / 2.0),
+            KeyCode::Char(']') => g.hz = tune(g.hz * 2.0),
+            KeyCode::Down => g.vpp = (g.vpp - 0.5).max(0.5),
+            KeyCode::Up => g.vpp = (g.vpp + 0.5).min(MAX_VPP),
+            // These do the same as everywhere else. The rest would change things out of sight.
+            KeyCode::Tab | KeyCode::Char('z' | '?') => return false,
+            _ => {}
+        }
+        self.typed.clear();
+        true
+    }
+
+    /// Handles keys that mean something else in the response view. Returns false to fall through.
+    fn response_key(&mut self, code: KeyCode) -> bool {
+        let spans = response::SPANS.len();
+        match code {
+            KeyCode::Enter if self.sweep.is_some() => {
+                self.sweep = None;
+                self.say("sweep stopped");
+            }
+            KeyCode::Enter => {
+                let last = std::mem::take(&mut self.response[0]);
+                // A sweep that was stopped early is not worth comparing with.
+                if last.len() > 1 {
+                    self.response[1] = last;
+                }
+                self.sweeps = self.sweeps.wrapping_add(1);
+                self.sweep = Some(Plan { id: self.sweeps, span: response::SPANS[self.span], vpp: self.generator.vpp });
+                self.running = true;
+            }
+            KeyCode::Left | KeyCode::Right => {
+                self.sweep = None;
+                self.span = (self.span + if code == KeyCode::Right { 1 } else { spans - 1 }) % spans;
+            }
+            KeyCode::Char('x') => {
+                self.sweep = None;
+                self.response = Default::default();
+            }
+            KeyCode::Char('w') => match self.save_response() {
+                Ok(name) => self.say(format!("saved {name}")),
+                Err(e) => self.say(format!("save failed: {e}")),
+            },
+            KeyCode::Up | KeyCode::Down | KeyCode::Char('s' | 'h' | 't' | 'e' | 'm' | 'f' | '[' | ']' | '0' | 'j' | 'k' | 'p' | ' ') => {}
+            _ => return false,
+        }
+        true
+    }
+
     fn key(&mut self, code: KeyCode) {
+        if self.generator_open && self.generator_key(code) {
+            return;
+        }
+        if code == KeyCode::Char('g') {
+            self.generator_open = true;
+            return;
+        }
         if code == KeyCode::Char('?') {
-            self.help = !self.help;
+            // The key list has no room in full screen, so asking for it leaves.
+            self.help = self.full || !self.help;
+            self.full = false;
+            return;
+        }
+        if code == KeyCode::Char('z') || (self.full && code == KeyCode::Esc) {
+            self.full = !self.full;
             return;
         }
         if self.view == View::Xy && self.xy_key(code) {
+            return;
+        }
+        if self.view == View::Response && self.response_key(code) {
             return;
         }
         if self.view == View::Tuner && self.tuner_key(code) {
@@ -414,12 +672,16 @@ impl App {
             KeyCode::Char('2') => return self.show(View::Xy),
             KeyCode::Char('3') => return self.show(View::Spectrum),
             KeyCode::Char('4') => return self.show(View::Tuner),
+            KeyCode::Char('5') => return self.show(View::Meters),
+            KeyCode::Char('6') => return self.show(View::Response),
             KeyCode::Tab => {
                 return self.show(match self.view {
                     View::Time => View::Xy,
                     View::Xy => View::Spectrum,
                     View::Spectrum => View::Tuner,
-                    View::Tuner => View::Time,
+                    View::Tuner => View::Meters,
+                    View::Meters => View::Response,
+                    View::Response => View::Time,
                 })
             }
             KeyCode::Char('s') => return self.arm_single(),
@@ -535,21 +797,72 @@ impl App {
         Ok(name)
     }
 
+    fn save_response(&self) -> Result<String> {
+        if self.response[0].is_empty() {
+            anyhow::bail!("nothing swept yet");
+        }
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
+        let name = format!("response-{stamp}.csv");
+        let mut out = String::from("hz,gain_db,phase_degrees\n");
+        for p in &self.response[0] {
+            out += &format!("{:.3},{:.2},{:.1}\n", p.hz, p.db, p.degrees);
+        }
+        std::fs::write(&name, out)?;
+        Ok(name)
+    }
+
+    /// The generator's state in a few words.
+    fn generator_text(&self) -> String {
+        let g = &self.generator;
+        let pitch = if g.wave == Wave::Noise { String::new() } else { format!(" {:.1} Hz", g.hz) };
+        format!("{}{pitch} {:.1} Vpp", g.wave.name(), g.vpp)
+    }
+
+    /// The generator panel: its state, then its keys.
+    fn generator_panel(&self) -> Line<'static> {
+        let g = &self.generator;
+        let mut spans = vec![
+            " GEN ".black().on_yellow(),
+            if g.on { " ON  ".green().bold() } else { " OFF ".red().bold() },
+            self.generator_text().bold(),
+        ];
+        if !self.typed.is_empty() {
+            spans.push(format!("  {}_ enter Hz, k kHz", self.typed).yellow());
+        }
+        spans.push("  space\u{a0}on/off  w\u{a0}wave  ←→\u{a0}semitone  [\u{a0}]\u{a0}octave  0-9\u{a0}type\u{a0}Hz  ↑↓\u{a0}level  g\u{a0}close".dark_gray());
+        spans.into()
+    }
+
     /// Draws the text. Returns the area left for the plot when pixels are available.
     fn draw(&self, f: &mut ratatui::Frame) -> Rect {
         let keys = match (self.help, self.view) {
             (false, View::Tuner) => "? keys  tab view  enter record  x clear  q quit",
-            (false, _) => "? keys  tab view  f fit  s single  space stop  q quit",
-            (_, View::Tuner) => "? hide keys  tab view  a/b channel  ↑↓ volts  enter record octave  x clear  space stop  w save table  q quit",
-            (_, View::Xy) => "? hide keys  tab view  ←→ time  ↑↓ scale  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  p persist  space stop  w save  q quit",
-            _ => "? hide keys  tab view  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p persist  space stop  w save  q quit",
+            (false, View::Response) => "? keys  tab view  enter sweep  ←→ range  g generator  q quit",
+            (_, View::Response) => "? hide keys  tab view  z full screen  enter start or stop sweep  ←→ range  x clear  g generator  w save  q quit",
+            (false, _) => "? keys  tab view  z full  g generator  f fit  s single  space stop  q quit",
+            (_, View::Tuner) => "? hide keys  tab view  z full screen  a/b channel  ↑↓ volts  enter record octave  x clear  space stop  w save table  q quit",
+            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  p persist  g generator  space stop  w save  q quit",
+            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p persist  g generator  space stop  w save  q quit",
         };
         // Non-breaking spaces keep each key beside its label when the line wraps.
         let keys = keys.replace("  ", "\n").replace(' ', "\u{a0}").replace('\n', "  ");
-        let help = Paragraph::new(keys.dark_gray()).wrap(Wrap { trim: true });
+        let keys: Line = if self.generator_open { self.generator_panel() } else { keys.dark_gray().into() };
+        let help = Paragraph::new(keys).wrap(Wrap { trim: true });
         let help_height = (help.line_count(f.area().width) as u16).clamp(1, 4);
         let meters = f.area().height >= 18;
         let info_height = if meters { 5 } else { 3 };
+        if self.full {
+            let area = self.draw_view(f, f.area());
+            // Trouble still has to show.
+            if let Some(m) = self.message() {
+                f.render_widget(Paragraph::new(m), Rect { height: 1, ..f.area() });
+            }
+            if self.generator_open {
+                let y = f.area().height.saturating_sub(help_height);
+                f.render_widget(help, Rect { y, height: help_height.min(f.area().height), ..f.area() });
+            }
+            return area;
+        }
         let [top, plot, info, bottom] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(4),
@@ -558,18 +871,33 @@ impl App {
         ])
         .areas(f.area());
         f.render_widget(self.header(), top);
-        let area = match self.view {
-            View::Time => self.draw_time(f, plot),
-            View::Xy => self.draw_xy(f, plot),
-            View::Spectrum => self.draw_spectrum(f, plot),
-            View::Tuner => {
-                self.draw_tuner(f, plot);
-                Rect::default()
-            }
-        };
+        let area = self.draw_view(f, plot);
         f.render_widget(Paragraph::new(self.readout(meters.then_some(info.width))), info);
         f.render_widget(help, bottom);
         area
+    }
+
+    fn draw_view(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
+        match self.view {
+            View::Time => self.draw_time(f, area),
+            View::Xy => self.draw_xy(f, area),
+            View::Spectrum => self.draw_spectrum(f, area),
+            View::Meters => self.draw_meters(f, area),
+            View::Response => self.draw_response(f, area),
+            View::Tuner => {
+                self.draw_tuner(f, area);
+                Rect::default()
+            }
+        }
+    }
+
+    /// The fault, or whatever the scope said in the last few seconds.
+    fn message(&self) -> Option<Span<'static>> {
+        if let Some(e) = &self.lost {
+            return Some(format!("  {e}").red());
+        }
+        let (text, at) = self.status.as_ref()?;
+        (at.elapsed() < Duration::from_secs(4)).then(|| format!("  {text}").magenta())
     }
 
     /// Sends the plot to the terminal as pixels.
@@ -580,13 +908,19 @@ impl App {
             screen.clear(out)?;
         } else {
             let (cw, ch) = cell_pixels();
-            let mut r = Raster::new(area.width as usize * cw, area.height as usize * ch);
+            let (w, h) = ((area.width as usize * cw) as f32, (area.height as usize * ch) as f32);
+            let moving = self.view == View::Meters || (self.view == View::Xy && self.beam);
+            // The terminal stretches a smaller picture to fit.
+            let shrink = if moving { (MOVING_PIXELS / (w * h)).sqrt().min(1.0) } else { 1.0 };
+            let mut r = Raster::new((w * shrink) as usize, (h * shrink) as usize);
             // Lines thicken with the font, so they look the same on a high density display.
-            let pen = (ch as f32 / 22.0).max(0.7);
+            let pen = (ch as f32 / 22.0 * shrink).max(0.7);
             match self.view {
                 View::Time => self.paint_time(&mut r, pen),
                 View::Xy => self.paint_xy(&mut r, pen),
                 View::Spectrum => self.paint_spectrum(&mut r, pen),
+                View::Meters => self.paint_meters(&mut r, pen),
+                View::Response => self.paint_response(&mut r, pen),
                 View::Tuner => {}
             }
             screen.show(out, &r, (area.x, area.y, area.width, area.height))?;
@@ -622,17 +956,35 @@ impl App {
         // Fit a true square into the area, whatever shape the cells are.
         let side = w.min(h);
         let at = |(x, y): (f64, f64)| (w / 2.0 + x as f32 * side / 2.0, h / 2.0 - y as f32 * side / 2.0);
-        for d in -4..=4 {
-            let d = d as f64 / 4.0;
-            r.rule(at((d, -1.0)), at((d, 1.0)), 1.0);
-            r.rule(at((-1.0, d)), at((1.0, d)), 1.0);
+        if !self.full {
+            for d in -4..=4 {
+                let d = d as f64 / 4.0;
+                r.rule(at((d, -1.0)), at((d, 1.0)), 1.0);
+                r.rule(at((-1.0, d)), at((1.0, d)), 1.0);
+            }
+            r.flush(GRID_COLOR);
+            r.rule(at((0.0, -1.0)), at((0.0, 1.0)), 1.0);
+            r.rule(at((-1.0, 0.0)), at((1.0, 0.0)), 1.0);
+            r.flush(AXIS_COLOR);
         }
-        r.flush(GRID_COLOR);
-        r.rule(at((0.0, -1.0)), at((0.0, 1.0)), 1.0);
-        r.rule(at((-1.0, 0.0)), at((1.0, 0.0)), 1.0);
-        r.flush(AXIS_COLOR);
+        if self.beam {
+            let Some(frame) = self.frames.back() else { return };
+            let pts: Vec<_> = self.xy_points(frame).into_iter().map(at).collect();
+            let head = self.beam_head();
+            for (i, p) in pts.windows(2).enumerate() {
+                r.line(p[0], p[1], pen, beam_level(i, pts.len() - 1, head));
+            }
+            r.flush(XY_COLOR);
+            if let Some(&spot) = pts.get((head * pts.len() as f64) as usize) {
+                r.line(spot, spot, pen * 7.0, 0.25);
+                r.flush(XY_COLOR);
+                r.line(spot, spot, pen * 3.0, 1.0);
+                r.flush(SPOT_COLOR);
+            }
+            return;
+        }
         for (frame, level) in self.history() {
-            let pts: Vec<_> = self.xy_points(frame).map(at).collect();
+            let pts: Vec<_> = self.xy_points(frame).into_iter().map(at).collect();
             for p in pts.windows(2) {
                 // A real beam is dimmer where it moves fast. This keeps jumps from hiding the figure.
                 let length = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
@@ -641,6 +993,11 @@ impl App {
             }
         }
         r.flush(XY_COLOR);
+    }
+
+    /// How far round the figure the moving beam is, from 0 to 1.
+    fn beam_head(&self) -> f64 {
+        (self.started.elapsed().as_secs_f64() / LAP.as_secs_f64()).fract()
     }
 
     fn paint_spectrum(&self, r: &mut Raster, pen: f32) {
@@ -678,17 +1035,31 @@ impl App {
             .map(move |(i, v)| ((i as f64 - frame.trigger) / per_div + TRIGGER_POS * 10.0, v as f64 / scale + self.position[c]))
     }
 
+    /// How long one closed figure takes to draw.
+    fn figure_seconds(&self) -> f64 {
+        if self.solo {
+            self.measures[self.channel].freq.map_or(f64::INFINITY, |f| 1.0 / f)
+        } else {
+            figure_seconds(&self.measures)
+        }
+    }
+
     /// The figure, from -1 to 1 each way. Draws one closed figure, since oscillators that
     /// are slightly out of tune smear the shape if it keeps going round.
-    fn xy_points<'a>(&'a self, frame: &'a Frame) -> impl Iterator<Item = (f64, f64)> + 'a {
-        let count = if self.xy_auto {
-            ((figure_seconds(&self.measures) * frame.settings.rate()) as usize).saturating_add(2)
-        } else {
-            DEPTH
-        };
+    fn xy_points(&self, frame: &Frame) -> Vec<(f64, f64)> {
+        let rate = frame.settings.rate();
+        let count = if self.xy_auto { ((self.figure_seconds() * rate) as usize).saturating_add(2) } else { DEPTH };
         let full = XY_FULL[self.xy_full.0];
-        let [x, y] = [0, 1].map(|c| dsp::smooth(&frame.volts[c], frame.settings.range(c).step()));
-        x.into_iter().zip(y).take(count).map(move |(x, y)| (x as f64 / full, y as f64 / full))
+        let trace = |c: usize| dsp::smooth(&frame.volts[c], frame.settings.range(c).step());
+        let scale = |(x, y): (f32, f32)| (x as f64 / full, y as f64 / full);
+        if self.solo {
+            let m = &self.measures[self.channel];
+            let delay = m.freq.map_or(DEPTH as f64 / 32.0, |f| rate / f / 4.0);
+            // Starting on a crossing keeps the moving beam from jumping when a capture arrives.
+            let start = if self.xy_auto { m.first as usize } else { 0 };
+            return delayed(&trace(self.channel), delay, start, count).into_iter().map(scale).collect();
+        }
+        trace(0).into_iter().zip(trace(1)).take(count).map(scale).collect()
     }
 
     fn header(&self) -> Paragraph<'static> {
@@ -721,15 +1092,14 @@ impl App {
             )
             .into(),
             format!("  persist {}", PERSIST[self.persist[(self.view != View::Xy) as usize]]).into(),
-            format!("  {:.1} fps  {}", self.fps, self.name).dark_gray(),
         ];
-        if let Some(e) = &self.lost {
-            spans.push(format!("  {e}").red());
-        } else if let Some((t, at)) = &self.status {
-            if at.elapsed() < Duration::from_secs(4) {
-                spans.push(format!("  {t}").magenta());
-            }
+        if self.sweep.is_some() {
+            spans.push("  gen sweep".yellow());
+        } else if self.generator.on {
+            spans.push(format!("  gen {}", self.generator_text()).yellow());
         }
+        spans.push(format!("  {:.1} fps  {}", self.fps, self.name).dark_gray());
+        spans.extend(self.message());
         Paragraph::new(Line::from(spans))
     }
 
@@ -764,7 +1134,8 @@ impl App {
                 spans.push(" CLIP".red().bold());
             }
             spans.push(format!("  {} V/div", VDIVS[self.settings.vdiv[c]]).dark_gray());
-            spans.push(format!("  {:+.2} mean  {:+.2} to {:+.2} V", m.mean, m.min, m.max).dark_gray());
+            let mean = m.mean.map_or("--".into(), |v| format!("{v:+.2}"));
+            spans.push(format!("  {} mean  {:+.2} to {:+.2} V", mean, m.min, m.max).dark_gray());
             lines.push(spans.into());
             if let Some(width) = meter {
                 lines.push(level_meter(m, clipped[c], COLORS[c], width));
@@ -824,8 +1195,12 @@ impl App {
 
     fn draw_xy(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
         let full = XY_FULL[self.xy_full.0];
-        let title = format!(" X: A  Y: B  ±{full} V{} ", if self.xy_auto { "" } else { "  manual, f for auto" });
+        let axes_text = if self.solo { format!("{} against itself ¼ cycle later", ["A", "B"][self.channel]) } else { "X: A  Y: B".into() };
+        let title = format!(" {axes_text}  ±{full} V{} ", if self.xy_auto { "" } else { "  manual, f for auto" });
         if self.screen.is_some() {
+            if self.full {
+                return area;
+            }
             f.buffer_mut().set_stringn(area.x, area.y, title, area.width as usize, Style::new().gray());
             return area;
         }
@@ -834,14 +1209,227 @@ impl App {
         let w = h * 2;
         let square = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
         let canvas = plain_canvas([-1.0, 1.0], [-1.0, 1.0], |ctx| {
-            ctx.draw(&Points { coords: &axes(), color: Color::DarkGray });
-            ctx.layer();
-            for (frame, level) in self.history() {
-                polyline(ctx, self.xy_points(frame), rgb(XY_COLOR, level));
+            if !self.full {
+                ctx.draw(&Points { coords: &axes(), color: Color::DarkGray });
+                ctx.layer();
+            }
+            match self.frames.back() {
+                Some(frame) if self.beam => {
+                    let pts = self.xy_points(frame);
+                    let head = self.beam_head();
+                    // Dim parts first, because the last color drawn in a character wins.
+                    let mut parts: Vec<_> = pts.windows(2).enumerate().map(|(i, p)| (beam_level(i, pts.len() - 1, head), p)).collect();
+                    parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    for (level, p) in parts {
+                        polyline(ctx, p.iter().copied(), rgb(XY_COLOR, level));
+                    }
+                }
+                _ => {
+                    for (frame, level) in self.history() {
+                        polyline(ctx, self.xy_points(frame).into_iter(), rgb(XY_COLOR, level));
+                    }
+                }
             }
         });
-        f.render_widget(canvas.block(plain_block(&title)), square);
+        let canvas = if self.full { canvas } else { canvas.block(plain_block(&title)) };
+        f.render_widget(canvas, square);
         square
+    }
+
+    /// Draws the dials with pixels. The labels are text, drawn by `draw_meters`.
+    fn paint_meters(&self, r: &mut Raster, pen: f32) {
+        let (w, h) = (r.width as f64, r.height as f64);
+        for (c, dial) in dials(w, h).iter().enumerate() {
+            for (color, lines) in dial.face() {
+                for l in lines {
+                    r.polyline(&l.iter().map(|p| (p.0 as f32, p.1 as f32)).collect::<Vec<_>>(), pen, 1.0);
+                }
+                r.flush(color);
+            }
+            let hub = (dial.pivot.0 as f32, dial.pivot.1 as f32);
+            let tip = dial.at(vu::place(self.needles[c].at), 0.97);
+            r.line(hub, (tip.0 as f32, tip.1 as f32), pen * 1.3, 1.0);
+            r.line(hub, hub, dial.radius as f32 * 0.05, 1.0);
+            r.flush(COLORS[c]);
+        }
+    }
+
+    fn draw_meters(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
+        let inner = if self.screen.is_some() || self.full { area } else { Block::bordered().inner(area) };
+        if inner.is_empty() {
+            return Rect::default();
+        }
+        // Work in pixels in both modes, so that the dials stay round.
+        let (cw, ch) = cell_pixels();
+        let (w, h) = (inner.width as f64 * cw as f64, inner.height as f64 * ch as f64);
+        let both = dials(w, h);
+        if self.screen.is_none() {
+            let canvas = plain_canvas([0.0, w], [0.0, h], |ctx| {
+                let up = |p: &(f64, f64)| (p.0, h - p.1);
+                for (c, dial) in both.iter().enumerate() {
+                    for (color, lines) in dial.face() {
+                        for l in lines {
+                            polyline(ctx, l.iter().map(up), rgb(color, 1.0));
+                        }
+                    }
+                    let needle = [dial.pivot, dial.at(vu::place(self.needles[c].at), 0.97)];
+                    ctx.layer();
+                    polyline(ctx, needle.iter().map(up), rgb(COLORS[c], 1.0));
+                }
+            });
+            if self.full {
+                f.render_widget(canvas, area);
+            } else {
+                f.render_widget(canvas.block(plain_block("")), area);
+            }
+        }
+        let buf = f.buffer_mut();
+        // Centres text on a pixel position, and drops whatever does not fit.
+        let mut put = |(x, y): (f64, f64), text: &str, style: Style| {
+            let left = (x / cw as f64 - text.chars().count() as f64 / 2.0).round();
+            let row = (y / ch as f64 - 0.5).round();
+            if left >= 0.0 && left + text.chars().count() as f64 <= inner.width as f64 && (0.0..inner.height as f64).contains(&row) {
+                buf.set_string(inner.x + left as u16, inner.y + row as u16, text, style);
+            }
+        };
+        for (c, dial) in both.iter().enumerate() {
+            let wide = dial.radius > 14.0 * cw as f64;
+            for m in vu::MARKS {
+                // The marks crowd together at the bottom of small dials.
+                if wide || [-20, -7, -3, 0, 3].contains(&m) {
+                    let style = Style::new().fg(if m > 0 { rgb(RED, 1.0) } else { Color::Gray });
+                    put(dial.at(vu::place(10f64.powf(m as f64 / 20.0)), 1.08 + 0.75 * ch as f64 / dial.radius), &format!("{}", m.abs()), style);
+                }
+            }
+            let (x, y) = dial.pivot;
+            let row = |n: f64| y + (n + 0.5) * ch as f64 + dial.radius * 0.05;
+            let vu = vu::to_vu(self.needles[c].at);
+            let reading = if vu < -40.0 { "  --  VU".into() } else { format!("{vu:+5.1} VU") };
+            put((x, row(0.0)), &format!("{}  {reading}", ["A", "B"][c]), Style::new().fg(rgb(COLORS[c], 1.0)).bold());
+            let lit = self.peaked[c].is_some_and(|t| t.elapsed() < PEAK_HOLD);
+            put((x, row(1.0)), "● PEAK", if lit { Style::new().fg(rgb(RED, 1.0)).bold() } else { Style::new().dark_gray() });
+        }
+        inner
+    }
+
+    /// Sweep results as lines on a unit square, each with a color and a brightness.
+    fn response_lines(&self) -> Vec<(Rgb, f32, Vec<(f64, f64)>)> {
+        let span = response::SPANS[self.span];
+        let mut out = Vec::new();
+        // The older sweep goes underneath.
+        for (points, level) in [(&self.response[1], 0.35), (&self.response[0], 1.0)] {
+            let seen: Vec<&Point> = points.iter().filter(|p| (span.0 * 0.97..=span.1 * 1.03).contains(&p.hz)).collect();
+            let mut phase: Vec<Vec<(f64, f64)>> = vec![Vec::new()];
+            let mut last = None;
+            for p in &seen {
+                // Break the line where the phase wraps, or is too faint to know.
+                if p.faint || last.is_some_and(|d: f64| (d - p.degrees).abs() > 180.0) {
+                    phase.push(Vec::new());
+                }
+                last = Some(p.degrees);
+                if !p.faint {
+                    phase.last_mut().unwrap().push((hz_x(p.hz, span), phase_y(p.degrees)));
+                }
+            }
+            out.extend(phase.into_iter().map(|l| (PHASE_COLOR, level, l)));
+            out.push((XY_COLOR, level, seen.iter().map(|p| (hz_x(p.hz, span), gain_y(p.db))).collect()));
+        }
+        out
+    }
+
+    fn paint_response(&self, r: &mut Raster, pen: f32) {
+        let (w, h) = (r.width as f32 - 1.0, r.height as f32 - 1.0);
+        let at = |(x, y): (f64, f64)| (x as f32 * w, (1.0 - y as f32) * h);
+        for (a, b, level) in response_grid(response::SPANS[self.span]) {
+            r.rule(at(a), at(b), level);
+        }
+        r.flush(GRID_COLOR);
+        r.rule(at((0.0, gain_y(0.0))), at((1.0, gain_y(0.0))), 1.0);
+        r.flush(AXIS_COLOR);
+        for (color, level, line) in self.response_lines() {
+            let pts: Vec<_> = line.into_iter().map(at).collect();
+            r.polyline(&pts, pen, level);
+            // The newest point stands out while a sweep runs.
+            if let (Some(&p), true, true) = (pts.last(), self.sweep.is_some(), color == XY_COLOR && level == 1.0) {
+                r.line(p, p, pen * 3.0, 1.0);
+            }
+            r.flush(color);
+        }
+    }
+
+    /// What the last sweep found, in one line.
+    fn response_summary(&self) -> String {
+        let (lo, hi) = response::SPANS[self.span];
+        let mut text = format!(" B/A  {}Hz to {}Hz  {:.1} Vpp", si(lo, ""), si(hi, ""), self.sweep.map_or(self.generator.vpp, |s| s.vpp));
+        if let Some(s) = &self.sweep {
+            return text + &format!("  point {} of {} ", self.response[0].len() + 1, s.len());
+        }
+        if let Some(s) = response::shape(&self.response[0]) {
+            text += &format!("  peak {:+.1} dB at {}Hz", s.peak.db, si(s.peak.hz, ""));
+            let edges: Vec<String> = [s.below, s.above].into_iter().flatten().map(|f| format!("{}Hz", si(f, ""))).collect();
+            if !edges.is_empty() {
+                text += &format!("  3 dB below peak at {}", edges.join(" and "));
+            }
+        }
+        text + " "
+    }
+
+    fn draw_response(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
+        let span = response::SPANS[self.span];
+        let inner = if self.screen.is_some() || self.full { area } else { Block::bordered().inner(area) };
+        if inner.is_empty() {
+            return Rect::default();
+        }
+        if self.screen.is_none() {
+            let canvas = plain_canvas([0.0, 1.0], [0.0, 1.0], |ctx| {
+                let mut dots = Vec::new();
+                for (a, b, level) in response_grid(span) {
+                    if level == 1.0 {
+                        dots.extend((0..=60).map(|i| i as f64 / 60.0).map(|t| (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)));
+                    }
+                }
+                ctx.draw(&Points { coords: &dots, color: Color::Rgb(60, 60, 60) });
+                ctx.layer();
+                for (color, level, line) in self.response_lines() {
+                    polyline(ctx, line.into_iter(), rgb(color, level));
+                }
+            });
+            if self.full {
+                f.render_widget(canvas, area);
+            } else {
+                f.render_widget(canvas.block(plain_block("")), area);
+            }
+        }
+        let style = Style::new().gray();
+        let row = |y: f64| inner.y + (((1.0 - y) * inner.height as f64) as u16).min(inner.height - 1);
+        let buf = f.buffer_mut();
+        for db in GAIN_LINES {
+            buf.set_stringn(inner.x, row(gain_y(db)), format!("{db:+.0} dB"), inner.width as usize, style);
+        }
+        for d in [90.0, 0.0, -90.0] {
+            buf.set_stringn(inner.x, row(phase_y(d)), format!("{d:+.0}°"), inner.width as usize, Style::new().fg(rgb(PHASE_COLOR, 0.8)));
+        }
+        for d in span.0.log10().ceil() as i32..=span.1.log10().floor() as i32 {
+            let hz = 10f64.powi(d);
+            let x = inner.x + (hz_x(hz, span) * inner.width as f64) as u16;
+            let room = inner.right().saturating_sub(x) as usize;
+            // The corner belongs to the decibels.
+            if x > inner.x + 7 {
+                buf.set_stringn(x, inner.bottom() - 1, format!("{}Hz", si(hz, "")), room, style);
+            }
+        }
+        let left = inner.x + 8.min(inner.width - 1);
+        buf.set_stringn(left, inner.y, self.response_summary(), (inner.right() - left) as usize, Style::new().white());
+        if self.response[0].is_empty() && self.sweep.is_none() {
+            let text = ["Patch the generator to input A and to the filter's input.", "Patch the filter's output to input B, then press enter."];
+            for (i, t) in text.iter().enumerate() {
+                let y = inner.y + 2 + i as u16;
+                if y < inner.bottom() {
+                    buf.set_stringn(left + 1, y, t, (inner.right() - left).saturating_sub(1) as usize, Style::new().white());
+                }
+            }
+        }
+        inner
     }
 
     fn draw_tuner(&self, f: &mut ratatui::Frame, area: Rect) {
@@ -983,6 +1571,115 @@ fn next_xy_scale(now: usize, peak: f64, small_since: &mut Option<Instant>, at: I
     }
 }
 
+/// The response plot runs from 0 to 1 each way, with the gain above the phase.
+const GAIN: [f64; 2] = [-66.0, 30.0];
+/// Steps of 12 dB, because filters are described in 12 or 24 dB per octave.
+const GAIN_LINES: [f64; 8] = [-60.0, -48.0, -36.0, -24.0, -12.0, 0.0, 12.0, 24.0];
+/// Height of the phase part, and where the gain part starts.
+const PHASE_TOP: f64 = 0.3;
+const GAIN_BOTTOM: f64 = 0.34;
+
+fn gain_y(db: f64) -> f64 {
+    GAIN_BOTTOM + ((db - GAIN[0]) / (GAIN[1] - GAIN[0])).clamp(0.0, 1.0) * (1.0 - GAIN_BOTTOM)
+}
+
+fn phase_y(degrees: f64) -> f64 {
+    (degrees + 180.0) / 360.0 * PHASE_TOP
+}
+
+fn hz_x(hz: f64, span: (f64, f64)) -> f64 {
+    ((hz / span.0).ln() / (span.1 / span.0).ln()).clamp(0.0, 1.0)
+}
+
+/// Lines from one point to another with a brightness, which is 1 for the main ones.
+fn response_grid(span: (f64, f64)) -> Vec<((f64, f64), (f64, f64), f32)> {
+    let mut out = Vec::new();
+    for d in span.0.log10().floor() as i32..=span.1.log10().floor() as i32 {
+        for m in 1..10 {
+            let hz = m as f64 * 10f64.powi(d);
+            if hz >= span.0 && hz <= span.1 {
+                let (x, level) = (hz_x(hz, span), if m == 1 { 1.0 } else { 0.35 });
+                out.push(((x, 0.0), (x, PHASE_TOP), level));
+                out.push(((x, GAIN_BOTTOM), (x, 1.0), level));
+            }
+        }
+    }
+    out.extend(GAIN_LINES.map(|db| ((0.0, gain_y(db)), (1.0, gain_y(db)), 1.0)));
+    out.extend([180.0, 90.0, 0.0, -90.0, -180.0].map(|d| ((0.0, phase_y(d)), (1.0, phase_y(d)), 1.0)));
+    out
+}
+
+/// A needle meter's place in the picture, in pixels.
+struct Dial {
+    pivot: (f64, f64),
+    radius: f64,
+}
+
+/// The two dials, side by side or one above the other, whichever makes them bigger.
+fn dials(w: f64, h: f64) -> [Dial; 2] {
+    let fit = |w: f64, h: f64| (w * 0.56).min(h * 0.66);
+    let beside = fit(w / 2.0, h) >= fit(w, h / 2.0);
+    let (cell_w, cell_h) = if beside { (w / 2.0, h) } else { (w, h / 2.0) };
+    let radius = fit(cell_w, cell_h);
+    [0.0, 1.0].map(|i| {
+        let (left, top) = if beside { (i * cell_w, 0.0) } else { (0.0, i * cell_h) };
+        // Room above for the numbers and below for the reading.
+        Dial { pivot: (left + cell_w / 2.0, top + cell_h / 2.0 + radius * 0.45), radius }
+    })
+}
+
+impl Dial {
+    /// The point at a place on the scale, `reach` radii from the pivot.
+    fn at(&self, place: f64, reach: f64) -> (f64, f64) {
+        let (across, up) = vu::direction(place);
+        (self.pivot.0 + across * self.radius * reach, self.pivot.1 - up * self.radius * reach)
+    }
+
+    /// The scale: the part up to 0 VU, then the red part.
+    fn face(&self) -> [(Rgb, Vec<Vec<(f64, f64)>>); 2] {
+        let zero = vu::place(1.0);
+        let arc = |from: f64, to: f64, reach: f64| (0..=40).map(|i| self.at(from + (to - from) * i as f64 / 40.0, reach)).collect();
+        let ticks = |hot: bool| {
+            vu::MARKS.into_iter().filter(move |&m| (m > 0) == hot).map(|m| {
+                let p = vu::place(10f64.powf(m as f64 / 20.0));
+                vec![self.at(p, 1.0), self.at(p, 1.08)]
+            })
+        };
+        let mut calm = vec![arc(0.0, zero, 1.0)];
+        calm.extend(ticks(false));
+        let mut hot = vec![arc(zero, 1.0, 1.0), arc(zero, 1.0, 1.02)];
+        hot.extend(ticks(true));
+        [((190, 198, 210), calm), (RED, hot)]
+    }
+}
+
+/// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
+/// down to a faint outline of the whole figure.
+fn beam_level(i: usize, n: usize, head: f64) -> f32 {
+    let behind = (head - i as f64 / n.max(1) as f64).rem_euclid(1.0);
+    ((1.0 - behind / 0.7).max(0.0).powi(2) as f32).max(0.1)
+}
+
+/// Each sample paired with the voltage `delay` samples later. Ends early rather than run
+/// off the end of the capture, and moves `start` back if that saves the figure.
+fn delayed(v: &[f32], delay: f64, start: usize, count: usize) -> Vec<(f32, f32)> {
+    let last = v.len().saturating_sub(delay.ceil() as usize + 1);
+    let count = count.min(last);
+    let start = start.min(last - count);
+    let (whole, part) = (delay as usize, delay.fract() as f32);
+    (start..start + count)
+        .map(|i| {
+            let (a, b) = (v[i + whole], v[(i + whole + 1).min(v.len() - 1)]);
+            (v[i], a + (b - a) * part)
+        })
+        .collect()
+}
+
+/// True past the top of the level meter, or when the input range clips.
+fn over(m: &Measure, clipped: bool) -> bool {
+    clipped || (m.max.max(-m.min) as f64) > METER_VOLTS
+}
+
 /// How long the two inputs take to trace one closed figure.
 fn figure_seconds(m: &[Measure; 2]) -> f64 {
     match (m[0].freq, m[1].freq) {
@@ -1000,8 +1697,7 @@ fn level_meter(m: &Measure, clipped: bool, color: Rgb, width: u16) -> Line<'stat
     let cells = (width as usize).saturating_sub(left.len() + right.len() + 1).max(11);
     let cell = |v: f64| (((v / METER_VOLTS + 1.0) / 2.0).clamp(0.0, 1.0) * (cells - 1) as f64).round() as usize;
     let (lo, hi, zero) = (cell(m.min as f64), cell(m.max as f64), cell(0.0));
-    let over = clipped || (m.max.max(-m.min) as f64) > METER_VOLTS;
-    let on = Style::new().fg(if over { Color::Red } else { rgb(color, 1.0) });
+    let on = Style::new().fg(if over(m, clipped) { Color::Red } else { rgb(color, 1.0) });
     let mut spans = vec![left.dark_gray()];
     spans.extend((0..cells).map(|i| match i {
         i if i == zero && (lo..=hi).contains(&i) => Span::styled("┿", on),
@@ -1082,6 +1778,123 @@ fn si(v: f64, unit: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Passes everything to the simulator, keeping a copy of what was sent.
+    struct Tap {
+        fake: crate::fake::Fake,
+        sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        /// Swallow level commands, as if the generator was not patched in.
+        unplugged: bool,
+    }
+
+    impl std::io::Write for Tap {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.sent.lock().unwrap().extend(data);
+            if self.unplugged && data.starts_with(b"W A") {
+                return Ok(data.len());
+            }
+            self.fake.write(data)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for Tap {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.fake.read(out)
+        }
+    }
+
+    /// Runs the worker with some requests until `done`, then quits. Returns the commands sent.
+    fn drive(unplugged: bool, asks: Vec<Control>, mut done: impl FnMut(Update) -> bool) -> Vec<String> {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tap = Tap { fake: crate::fake::Fake::new(), sent: sent.clone(), unplugged };
+        let dev = Device::open(Box::new(tap), Duration::ZERO).unwrap();
+        let (ctl, ctl_rx) = channel();
+        let (tx, rx) = channel();
+        let handle = std::thread::spawn(move || worker(dev, ctl_rx, tx));
+        asks.into_iter().for_each(|a| ctl.send(a).unwrap());
+        while !done(rx.recv_timeout(Duration::from_secs(20)).expect("worker went quiet")) {}
+        ctl.send(Control::Quit).unwrap();
+        handle.join().unwrap();
+        let bytes = sent.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap().lines().map(String::from).collect()
+    }
+
+    #[test]
+    fn the_generator_is_left_alone_until_used_and_silent_after_quitting() {
+        let sent = drive(false, vec![], |u| matches!(u, Update::Frame(_)));
+        assert!(!sent.iter().any(|c| c.starts_with('W')));
+        let g = Generator { on: true, ..Default::default() };
+        let sent = drive(false, vec![Control::Generate(g)], |u| matches!(u, Update::Frame(f) if f.volts[0][0].abs() < 3.1));
+        assert!(sent.iter().any(|c| c == "W A 255"));
+        assert_eq!(sent.iter().rfind(|c| c.starts_with("W A")).unwrap(), "W A 0");
+    }
+
+    #[test]
+    fn a_sweep_reports_every_point_then_goes_quiet() {
+        let plan = Plan { id: 7, span: (1000.0, 2000.0), vpp: 6.0 };
+        let mut points = 0;
+        let sent = drive(false, vec![Control::Sweep(Some(plan))], |u| match u {
+            Update::Point(7, _) => {
+                points += 1;
+                false
+            }
+            Update::Swept(7, failed) => {
+                assert_eq!(failed, None);
+                true
+            }
+            _ => false,
+        });
+        assert_eq!(points, plan.len());
+        assert_eq!(sent.iter().rfind(|c| c.starts_with("W A")).unwrap(), "W A 0");
+    }
+
+    #[test]
+    fn a_sweep_stops_when_input_a_hears_nothing() {
+        let plan = Plan { id: 1, span: (1000.0, 2000.0), vpp: 6.0 };
+        drive(true, vec![Control::Sweep(Some(plan))], |u| match u {
+            Update::Point(..) => panic!("measured without a generator"),
+            Update::Swept(1, failed) => failed.is_some(),
+            _ => false,
+        });
+    }
+
+    #[test]
+    fn a_delayed_sine_draws_a_circle() {
+        let period = 397.3;
+        let v: Vec<f32> = (0..DEPTH).map(|i| 5.0 * (std::f32::consts::TAU * i as f32 / period).sin()).collect();
+        let pts = delayed(&v, period as f64 / 4.0, 396, 399);
+        assert_eq!(pts.len(), 399);
+        assert!(pts.iter().all(|p| (p.0.hypot(p.1) - 5.0).abs() < 0.01));
+        let gap = (pts[0].0 - pts[398].0).hypot(pts[0].1 - pts[398].1);
+        assert!(gap < 0.1, "{gap}");
+        // Nothing here may run off the end.
+        for (delay, start, count) in [(0.0, 0, DEPTH), (900.5, 1000, 500), (5000.0, 3, 7), (32.0, 0, usize::MAX)] {
+            delayed(&v, delay, start, count);
+        }
+    }
+
+    #[test]
+    fn the_beam_is_brightest_at_its_head_and_fades_behind() {
+        assert!(beam_level(50, 100, 0.5) > 0.99);
+        assert!(beam_level(40, 100, 0.5) > beam_level(20, 100, 0.5));
+        assert_eq!(beam_level(55, 100, 0.5), 0.1);
+        // The tail carries on across the join.
+        assert!(beam_level(99, 100, 0.0) > 0.9);
+    }
+
+    #[test]
+    fn dials_stay_inside_the_picture() {
+        for (w, h) in [(1600.0, 500.0), (400.0, 900.0), (800.0, 800.0)] {
+            for d in dials(w, h) {
+                for p in (0..=10).map(|i| d.at(i as f64 / 10.0, 1.08)).chain([d.pivot]) {
+                    assert!((0.0..=w).contains(&p.0) && (0.0..=h).contains(&p.1), "{w}x{h} {p:?}");
+                }
+            }
+        }
+    }
 
     const SIX: usize = 7;
     const EIGHT: usize = 8;

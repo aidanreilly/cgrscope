@@ -6,29 +6,61 @@ use std::f32::consts::PI;
 pub struct Measure {
     pub min: f32,
     pub max: f32,
-    pub mean: f32,
+    /// Missing when the signal moves but the capture holds no whole cycle to average.
+    pub mean: Option<f32>,
     pub vpp: f32,
     pub freq: Option<f64>,
     /// Fractional index of the first rising crossing.
-    first: f64,
+    pub first: f64,
 }
 
 /// Swings smaller than this many ADC counts have no frequency.
 const NOISE_COUNTS: f32 = 4.0;
 
-/// Frequency comes from rising crossings of the midpoint, with hysteresis to reject noise.
-/// `step` is volts per ADC count on the range the capture was taken with.
-pub fn measure(v: &[f32], rate: f64, step: f32) -> Measure {
-    let min = v.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mean = v.iter().sum::<f32>() / v.len() as f32;
-    let vpp = max - min;
-    let mut m = Measure { min, max, mean, vpp, ..Default::default() };
-    // A few ADC counts of wobble is noise, whatever the input range.
-    if vpp < NOISE_COUNTS * step {
-        return m;
+/// Samples ignored at each end of the voltage range, so a stray one or two cannot move it.
+const STRAYS: usize = 2;
+
+/// The lowest and highest voltage, leaving out `STRAYS` samples at each end.
+fn extremes(v: &[f32]) -> (f32, f32) {
+    let mut s = v.to_vec();
+    let k = STRAYS.min(s.len().saturating_sub(1) / 2);
+    let last = s.len() - 1;
+    let min = *s.select_nth_unstable_by(k, f32::total_cmp).1;
+    let max = *s.select_nth_unstable_by(last - k, f32::total_cmp).1;
+    (min, max)
+}
+
+/// Replaces each sample with the middle one of itself and its neighbors, which removes lone
+/// strays that would otherwise count as crossings. Returns `None` if the signal is too fast
+/// for that, with peaks so narrow that they would be cut down as well.
+fn without_strays(v: &[f32], vpp: f32) -> Option<Vec<f32>> {
+    let mut out = v.to_vec();
+    for i in 1..v.len().saturating_sub(1) {
+        let (a, b, c) = (v[i - 1], v[i], v[i + 1]);
+        out[i] = a.min(b).max(a.max(b).min(c));
     }
-    let (mid, hyst) = ((max + min) / 2.0, vpp * 0.15);
+    let (min, max) = extremes(&out);
+    (max - min > vpp * 0.95).then_some(out)
+}
+
+/// The mean between two fractional sample positions, taking the trace as straight lines.
+fn mean_between(v: &[f32], from: f64, to: f64) -> f32 {
+    let at = |t: f64| {
+        let i = (t as usize).min(v.len() - 2);
+        v[i] as f64 + (v[i + 1] - v[i]) as f64 * (t - i as f64)
+    };
+    let (mut area, mut t) = (0.0, from);
+    while t < to {
+        let next = (t.floor() + 1.0).min(to);
+        area += (at(t) + at(next)) / 2.0 * (next - t);
+        t = next;
+    }
+    (area / (to - from)) as f32
+}
+
+/// Fractional indexes where `v` rises through `mid`. It has to swing `hyst` past `mid` on both
+/// sides to count, which rejects noise.
+fn rising(v: &[f32], mid: f32, hyst: f32) -> Vec<f64> {
     let mut low = false;
     let mut cross = None;
     let mut hits = Vec::new();
@@ -44,6 +76,34 @@ pub fn measure(v: &[f32], rate: f64, step: f32) -> Measure {
             hits.extend(cross.take());
             low = false;
         }
+    }
+    hits
+}
+
+/// The mean covers whole cycles, because a part cycle at the end of the capture would pull it
+/// up or down depending on where the capture started. A cycle can run between rising or falling
+/// crossings, whichever pair is further apart. A still voltage uses every sample.
+/// Frequency comes from rising crossings of the midpoint, with hysteresis to reject noise.
+/// `step` is volts per ADC count on the range the capture was taken with.
+pub fn measure(v: &[f32], rate: f64, step: f32) -> Measure {
+    let (min, max) = extremes(v);
+    let vpp = max - min;
+    let mut m = Measure { min, max, vpp, ..Default::default() };
+    // A few ADC counts of wobble is noise, whatever the input range.
+    if vpp < NOISE_COUNTS * step {
+        m.mean = Some(v.iter().sum::<f32>() / v.len() as f32);
+        return m;
+    }
+    let cleaned = without_strays(v, vpp);
+    let v = cleaned.as_deref().unwrap_or(v);
+    let (mid, hyst) = ((max + min) / 2.0, vpp * 0.15);
+    let hits = rising(v, mid, hyst);
+    // Falling crossings are the rising ones of the signal turned upside down.
+    let falls = rising(&v.iter().map(|x| -x).collect::<Vec<_>>(), -mid, hyst);
+    let span = |h: &[f64]| h.last().zip(h.first()).map_or(0.0, |(b, a)| b - a);
+    let longest = if span(&falls) > span(&hits) { &falls } else { &hits };
+    if let [from, .., to] = longest[..] {
+        m.mean = Some(mean_between(v, from, to));
     }
     if let [first, _, ..] = hits[..] {
         m.first = first;
@@ -166,6 +226,58 @@ mod tests {
         let (a, b) = (measure(&sine(5.3, 2.0, 0.0), 1024.0, 0.05), measure(&sine(5.3, 1.0, -PI / 2.0), 1024.0, 0.05));
         assert!((a.freq.unwrap() - 5.3).abs() < 0.01);
         assert!((phase(&a, &b, 1024.0).unwrap() - 90.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn mean_does_not_depend_on_where_the_capture_starts() {
+        for k in 0..20 {
+            let v: Vec<f32> = (0..1024).map(|i| 1.0 + 5.0 * (2.0 * PI * (i as f32 / 355.0 + k as f32 / 20.0)).sin()).collect();
+            let m = measure(&v, 39062.5, 0.0521);
+            assert!((m.mean.unwrap() - 1.0).abs() < 0.02, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn one_and_a_half_cycles_always_give_a_mean() {
+        for k in 0..50 {
+            let v: Vec<f32> = (0..1024).map(|i| 1.0 + 5.0 * (2.0 * PI * (i as f32 * 1.65 / 1024.0 + k as f32 / 50.0)).sin()).collect();
+            let m = measure(&v, 39062.5, 0.0521);
+            assert!((m.mean.unwrap() - 1.0).abs() < 0.02, "{k} {m:?}");
+        }
+    }
+
+    #[test]
+    fn mean_is_missing_without_a_whole_cycle_but_not_for_dc() {
+        let ramp: Vec<f32> = (0..1024).map(|i| i as f32 * 0.005).collect();
+        assert_eq!(measure(&ramp, 39062.5, 0.0521).mean, None);
+        assert_eq!(measure(&[2.5; 1024], 39062.5, 0.0521).mean, Some(2.5));
+    }
+
+    #[test]
+    fn stray_samples_do_not_move_the_range() {
+        let mut v: Vec<f32> = (0..1024).map(|i| 5.0 * (i as f32 * 0.02).sin()).collect();
+        let clean = measure(&v, 39062.5, 0.0521);
+        v[300] = -6.41;
+        v[700] = 7.0;
+        let m = measure(&v, 39062.5, 0.0521);
+        assert!((m.vpp - clean.vpp).abs() < 0.02 && (m.min - clean.min).abs() < 0.02, "{m:?}");
+    }
+
+    #[test]
+    fn a_stray_sample_is_not_a_crossing() {
+        let mut v: Vec<f32> = (0..1024).map(|i| 5.0 * (2.0 * PI * i as f32 / 355.0).sin()).collect();
+        v[90] = -6.41;
+        let m = measure(&v, 39062.5, 0.0521);
+        assert!((m.freq.unwrap() - 39062.5 / 355.0).abs() < 0.5 && m.mean.unwrap().abs() < 0.05, "{m:?}");
+    }
+
+    #[test]
+    fn fast_signals_keep_their_frequency() {
+        for period in [2.7f32, 3.3, 5.1, 9.7] {
+            let v: Vec<f32> = (0..1024).map(|i| 5.0 * (2.0 * PI * i as f32 / period).sin()).collect();
+            let f = measure(&v, 1000.0, 0.0521).freq.unwrap();
+            assert!((f - 1000.0 / period as f64).abs() < 1.0, "{period} {f}");
+        }
     }
 
     #[test]

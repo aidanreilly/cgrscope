@@ -1,5 +1,6 @@
 //! Capture sequencing on top of any byte transport.
 
+use crate::generator::{frequency_cmd, level_cmd, Generator, Wave};
 use crate::protocol::*;
 use anyhow::{bail, Context, Result};
 use std::io::{ErrorKind, Read, Write};
@@ -20,6 +21,9 @@ pub const VDIVS: [f32; 9] = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
 pub const TRIGGER_POS: f64 = 0.1;
 /// The original software places the trigger five samples early.
 const TRIGGER_LATENCY: usize = 5;
+/// Auto mode waits at least this long for a trigger, as the original software does. A shorter
+/// wait gives up on slow signals and shows a slice from a random point in the cycle.
+const AUTO_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -89,6 +93,8 @@ pub struct Device {
     offsets: Offsets,
     pub ident: String,
     sent: Vec<(&'static str, String)>,
+    /// The waveform stored in the generator.
+    stored: Option<Wave>,
 }
 
 impl Device {
@@ -100,6 +106,7 @@ impl Device {
             offsets: Offsets::default(),
             ident: String::new(),
             sent: Vec::new(),
+            stored: None,
         };
         // Blank lines flush any half-typed command out of the instrument.
         d.command("")?;
@@ -188,9 +195,37 @@ impl Device {
         Ok(())
     }
 
+    /// Sets the generator up, sending only what changed.
+    pub fn generate(&mut self, g: &Generator) -> Result<()> {
+        if !g.on {
+            return self.silence();
+        }
+        if g.wave == Wave::Noise {
+            self.set("output", "W N".into())?;
+        } else {
+            if self.stored != Some(g.wave) {
+                self.stored = None;
+                for (i, v) in g.wave.table().into_iter().enumerate() {
+                    self.command(&format!("W S {i} {v}"))?;
+                }
+                self.command("W P")?;
+                self.stored = Some(g.wave);
+            }
+            self.set("frequency", frequency_cmd(g.hz))?;
+            self.set("output", "W W".into())?;
+        }
+        self.set("amplitude", level_cmd(g.vpp))
+    }
+
+    /// Turns the generator down to nothing.
+    pub fn silence(&mut self) -> Result<()> {
+        self.set("amplitude", level_cmd(0.0))
+    }
+
     /// Clears stale input and resends every register on the next capture.
     pub fn resync(&mut self) -> Result<()> {
         self.sent.clear();
+        self.stored = None;
         self.drain(Duration::from_millis(300))
     }
 
@@ -208,7 +243,7 @@ impl Device {
         self.command("S G")?;
 
         let window = Duration::from_secs_f64(DEPTH as f64 / s.rate());
-        let auto_at = Instant::now() + window.mul_f64(1.2) + Duration::from_millis(100);
+        let auto_at = Instant::now() + (window.mul_f64(1.2) + Duration::from_millis(100)).max(AUTO_WAIT);
         let mut forced: Option<Instant> = None;
         let mut abandoned = false;
         let address = loop {
@@ -365,6 +400,26 @@ mod tests {
         assert!(d.capture(&s, &mut stop).unwrap().is_none());
         s.level = 0.0;
         assert!(d.capture(&s, &mut || false).unwrap().unwrap().triggered);
+    }
+
+    #[test]
+    fn generator_plays_every_wave_and_stops() {
+        let mut d = device();
+        let s = Settings::default();
+        let mut peak = |g: Generator| {
+            d.generate(&g).unwrap();
+            let f = d.capture(&s, &mut || false).unwrap().unwrap();
+            dsp::measure(&f.volts[0], s.rate(), s.range(0).step())
+        };
+        for wave in [Wave::Sine, Wave::Triangle, Wave::Saw, Wave::Square] {
+            let m = peak(Generator { wave, hz: 200.0, vpp: 4.0, on: true });
+            assert!((m.vpp - 4.0).abs() < 0.2 && (m.freq.unwrap() - 200.0).abs() < 1.0, "{wave:?} {m:?}");
+        }
+        assert!(peak(Generator { wave: Wave::Noise, hz: 200.0, vpp: 6.0, on: true }).vpp > 4.0);
+        // The stored wave comes back after noise, and off goes back to the demo signal.
+        let m = peak(Generator { wave: Wave::Square, hz: 300.0, vpp: 6.0, on: true });
+        assert!((m.freq.unwrap() - 300.0).abs() < 1.0);
+        assert!((peak(Generator::default()).vpp - 10.0).abs() < 0.4);
     }
 
     #[test]

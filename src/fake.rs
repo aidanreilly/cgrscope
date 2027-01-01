@@ -1,5 +1,6 @@
 //! A stand-in CGR-101 that answers the real protocol, used by `--demo` and the tests.
 
+use crate::generator::{MAX_VPP, POINTS};
 use crate::protocol::*;
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
@@ -17,7 +18,77 @@ enum Input {
     Vco,
 }
 
+/// The simulated circuit between the generator and input B: a resonant 12 dB per octave
+/// low pass at 1 kHz. Returns the gain, and the phase in radians.
+pub fn filter(hz: f64) -> (f64, f64) {
+    const Q: f64 = 2.0;
+    let w = hz / 1000.0;
+    let (re, im) = (1.0 - w * w, w / Q);
+    (1.0 / re.hypot(im), -im.atan2(re))
+}
+
+/// Harmonics kept of the generator's wave.
+const HARMONICS: usize = 40;
+
+/// The simulated generator. While it plays, it is patched to input A, and through `filter`
+/// to input B.
+struct Player {
+    buffer: [u8; POINTS],
+    table: [u8; POINTS],
+    /// Sine and cosine parts of each harmonic of the table, in volts at full level.
+    harmonics: Vec<(f64, f64)>,
+    steps: u32,
+    level: u8,
+    noise: bool,
+}
+
+impl Player {
+    fn volts(byte: u8) -> f64 {
+        (127.5 - byte as f64) / 127.5 * MAX_VPP / 2.0
+    }
+
+    fn program(&mut self) {
+        self.table = self.buffer;
+        self.harmonics = (1..=HARMONICS)
+            .map(|k| {
+                let mut sum = (0.0, 0.0);
+                for (i, &b) in self.table.iter().enumerate() {
+                    let (s, c) = (TAU * (k * i) as f64 / POINTS as f64).sin_cos();
+                    sum.0 += Self::volts(b) * s * 2.0 / POINTS as f64;
+                    sum.1 += Self::volts(b) * c * 2.0 / POINTS as f64;
+                }
+                sum
+            })
+            .collect();
+    }
+
+    fn output(&self, channel: usize, t: f64) -> f64 {
+        let level = self.level as f64 / 255.0;
+        if self.noise {
+            // A new random voltage each step, with slower steps after the filter.
+            let step = (t * if channel == 0 { 1e6 } else { 2e3 }).floor();
+            let random = ((step * 12.9898).sin() * 43758.5453).rem_euclid(1.0);
+            return (random - 0.5) * MAX_VPP * level * if channel == 0 { 1.0 } else { 0.3 };
+        }
+        let hz = self.steps as f64 * 0.09313225746;
+        let p = (hz * t).rem_euclid(1.0);
+        if channel == 0 {
+            return Self::volts(self.table[(p * POINTS as f64) as usize % POINTS]) * level;
+        }
+        let parts = self.harmonics.iter().enumerate().filter(|(_, h)| h.0.hypot(h.1) > 0.01);
+        level * parts
+            .map(|(i, &(s, c))| {
+                let k = (i + 1) as f64;
+                let (gain, phase) = filter(k * hz);
+                let (sin, cos) = (TAU * k * p + phase).sin_cos();
+                gain * (s * sin + c * cos)
+            })
+            .sum::<f64>()
+    }
+}
+
 pub struct Fake {
+    player: Player,
     input: Input,
     epoch: Instant,
     line: Vec<u8>,
@@ -39,7 +110,9 @@ pub struct Fake {
 impl Fake {
     pub fn new() -> Self {
         let now = Instant::now();
+        let player = Player { buffer: [128; POINTS], table: [128; POINTS], harmonics: Vec::new(), steps: 0, level: 0, noise: false };
         Fake {
+            player,
             input: Input::Fifth,
             epoch: now,
             line: Vec::new(),
@@ -73,6 +146,9 @@ impl Fake {
 
     /// Two oscillators a fifth apart, the upper one slightly sharp so the figure turns.
     fn signal(&self, channel: usize, t: f64) -> f64 {
+        if self.player.level > 0 {
+            return self.player.output(channel, t);
+        }
         let hz = match self.input {
             Input::Pair(a, _) if channel == 0 => return 10.0 * (a * t).fract() - 5.0,
             Input::Pair(_, b) => return if (b * t).fract() < 0.5 { 5.0 } else { -5.0 },
@@ -172,6 +248,12 @@ impl Fake {
             ["S", "C", ..] => self.post = (n(2) << 8 | n(3)) as usize,
             ["S", "R", ..] => self.reg = n(2) as u8,
             ["S", "G"] => self.arm(),
+            ["W", "S", ..] => self.player.buffer[n(2) as usize % POINTS] = n(3) as u8,
+            ["W", "P"] => self.player.program(),
+            ["W", "F", ..] => self.player.steps = u32::from_be_bytes([2, 3, 4, 5].map(|i| n(i) as u8)),
+            ["W", "A", ..] => self.player.level = n(2) as u8,
+            ["W", "W"] => self.player.noise = false,
+            ["W", "N"] => self.player.noise = true,
             ["S", "D", "5"] if self.armed && self.reg & (1 << 6) != 0 => {
                 let t = self.now();
                 self.pending = Some((t, t + self.post as f64 / self.rate()));

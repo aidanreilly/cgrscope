@@ -1,10 +1,13 @@
 mod device;
 mod dsp;
 mod fake;
+mod generator;
 mod gfx;
 mod protocol;
+mod response;
 mod tuner;
 mod ui;
+mod vu;
 
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
@@ -97,7 +100,8 @@ fn probe(name: &str, dev: &mut Device) -> Result<()> {
     for (c, (label, v)) in ["A", "B"].iter().zip(&frame.volts).enumerate() {
         let m = dsp::measure(v, s.rate(), s.range(c).step());
         let f = m.freq.map_or("no frequency".into(), |f| format!("{f:.2} Hz"));
-        println!("input {label}   {:+.2} V to {:+.2} V, mean {:+.2} V, {f}", m.min, m.max, m.mean);
+        let mean = m.mean.map_or("--".into(), |v| format!("{v:+.2} V"));
+        println!("input {label}   {:+.2} V to {:+.2} V, mean {mean}, {f}", m.min, m.max);
     }
     Ok(())
 }
