@@ -290,6 +290,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
     app.show(view);
     let _ = ctl.send(Control::Set(app.settings.clone()));
     let mut terminal = ratatui::init();
+    set_title(true);
     if graphics == Graphics::Kitty || (graphics == Graphics::Auto && gfx::supported()) {
         app.screen = Some(gfx::Screen::default());
     }
@@ -297,10 +298,20 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
     if let Some(mut s) = app.screen.take() {
         let _ = s.clear(&mut std::io::stdout());
     }
+    set_title(false);
     ratatui::restore();
     let _ = ctl.send(Control::Quit);
     let _ = handle.join();
     result
+}
+
+/// Names the terminal window `cgrscope` while the scope runs, then puts the old title back.
+/// Saves the old title on the terminal's title stack. Terminals without that stack ignore it.
+fn set_title(on: bool) {
+    let seq = if on { "\x1b[22;0t\x1b]0;cgrscope\x07" } else { "\x1b[23;0t" };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 impl App {
