@@ -44,21 +44,31 @@ const SLOW_FLOOR: Duration = Duration::from_millis(250);
 
 /// Sets how often fading pictures are repainted, slowing down when the terminal can't keep up.
 struct Pacer {
+    /// Time from the start of one paint to the start of the next.
     period: Duration,
+    /// How long the last paint took.
+    took: Duration,
 }
 
 impl Pacer {
     fn new() -> Pacer {
-        Pacer { period: FAST }
+        Pacer { period: FAST, took: Duration::ZERO }
     }
 
-    /// Learns from how long the last paint took, including sending it to the terminal.
+    /// Learns from how long the last frame took to draw, send and paint.
     fn after_paint(&mut self, took: Duration) {
+        self.took = took;
         self.period = if took > self.period.mul_f32(0.8) {
             took.mul_f32(1.25).min(SLOW_FLOOR)
         } else {
             self.period.mul_f32(0.95).max(FAST)
         };
+    }
+
+    /// How long to wait after a paint ends before the next one. At least a quarter of the
+    /// last paint, so a very slow terminal still leaves time for keys and other work.
+    fn wait(&self) -> Duration {
+        self.period.saturating_sub(self.took).max(self.took / 4)
     }
 }
 /// How long a capture glows after it arrives, the choices `p` steps through.
@@ -359,7 +369,7 @@ impl App {
         let mut ticked = Instant::now();
         let mut painted = Rect::default();
         let mut pacer = Pacer::new();
-        let mut last_paint = Instant::now();
+        let mut last_paint_end = Instant::now();
         let mut was_glowing = false;
         loop {
             let begun = Instant::now();
@@ -394,7 +404,9 @@ impl App {
                 View::Xy => self.beam && !self.frames.is_empty(),
                 _ => false,
             };
-            dirty |= glow_repaint_due(std::mem::replace(&mut was_glowing, glowing), glowing, last_paint.elapsed(), pacer.period);
+            dirty |= glow_repaint_due(std::mem::replace(&mut was_glowing, glowing), glowing, last_paint_end.elapsed(), pacer.wait());
+            let frame_start = Instant::now();
+            let mut synced = false;
             let mut area = Rect::default();
             term.draw(|f| area = self.draw(f))?;
             // The text cells under the picture stay blank, so ratatui never rewrites them. When
@@ -402,25 +414,35 @@ impl App {
             if self.screen.is_some() && area != std::mem::replace(&mut painted, area) {
                 // Terminal::clear asks where the cursor is and waits, so clear by hand. Two
                 // swaps leave ratatui's record of the screen blank, so it redraws every cell.
+                // A synchronized update hides the blank screen until the picture is back.
                 let mut out = std::io::stdout();
-                out.write_all(b"\x1b[2J")?;
+                out.write_all(b"\x1b[?2026h\x1b[2J")?;
                 out.flush()?;
+                synced = true;
                 term.swap_buffers();
                 term.swap_buffers();
                 term.draw(|f| area = self.draw(f))?;
                 dirty = true;
             }
             if dirty {
-                let started = Instant::now();
                 self.paint(area)?;
                 if glowing {
-                    pacer.after_paint(started.elapsed());
+                    pacer.after_paint(frame_start.elapsed());
                 }
-                last_paint = begun;
+                last_paint_end = Instant::now();
                 dirty = false;
             }
-            let period = if glowing { pacer.period } else { REDRAW };
-            if event::poll(period.saturating_sub(begun.elapsed()).max(Duration::from_millis(1)))? {
+            if synced {
+                let mut out = std::io::stdout();
+                out.write_all(b"\x1b[?2026l")?;
+                out.flush()?;
+            }
+            let wait = if glowing {
+                pacer.wait().saturating_sub(last_paint_end.elapsed())
+            } else {
+                REDRAW.saturating_sub(begun.elapsed())
+            };
+            if event::poll(wait.max(Duration::from_millis(1)))? {
                 let event = event::read()?;
                 // A key or a resize can both change the picture.
                 dirty = true;
@@ -1232,7 +1254,6 @@ impl App {
         lines
     }
 
-    /// Recent frames, oldest first, each with a brightness.
     /// How long a capture glows in the current view.
     fn glow(&self) -> Duration {
         GLOW[self.persist[(self.view != View::Xy) as usize]]
@@ -1240,6 +1261,7 @@ impl App {
 
     /// Recent frames, oldest first, each with a brightness from its age.
     fn history(&self) -> impl Iterator<Item = (&Frame, f32)> {
+        debug_assert_eq!(self.frames.len(), self.arrived.len(), "each frame needs its arrival time");
         let levels = glow_levels(&self.arrived, Instant::now(), self.glow());
         self.frames.iter().zip(levels).filter(|&(_, level)| level > 0.0)
     }
@@ -1249,7 +1271,6 @@ impl App {
         let (now, glow) = (Instant::now(), self.glow());
         self.arrived.iter().skip(1).any(|&t| now - t < glow)
     }
-
 
     fn draw_time(&self, f: &mut ratatui::Frame, area: Rect) -> Rect {
         let inner = if self.screen.is_some() {
@@ -1740,9 +1761,6 @@ impl Dial {
     }
 }
 
-/// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
-/// down to a faint outline of the whole figure.
-/// Brightness of a capture `age` old: full on arrival, easing to nothing at `glow`.
 /// Maps X-Y coordinates from -1 to 1 onto a true square in the middle of a `w` by `h` picture,
 /// whatever shape the cells are.
 fn xy_mapper(w: f32, h: f32) -> impl Fn((f64, f64)) -> (f32, f32) + Copy {
@@ -1780,10 +1798,10 @@ fn xy_grid(r: &mut Raster, full: bool) {
     r.flush(AXIS_COLOR);
 }
 
-/// Whether a fading picture needs repainting: each period while it fades, and once more when
-/// the last old trace has gone, so no dim ghost is left on screen.
-fn glow_repaint_due(was_glowing: bool, glowing: bool, since_last: Duration, period: Duration) -> bool {
-    (glowing && since_last >= period) || (was_glowing && !glowing)
+/// Whether a fading picture needs repainting: once `wait` has passed since the last paint
+/// ended, and once more when the last old trace has gone, so no dim ghost is left on screen.
+fn glow_repaint_due(was_glowing: bool, glowing: bool, since_last: Duration, wait: Duration) -> bool {
+    (glowing && since_last >= wait) || (was_glowing && !glowing)
 }
 
 /// Whether a view's picture changes every repaint, so it is drawn smaller to keep up.
@@ -1803,6 +1821,7 @@ fn speed_level(len_px: f32, pen: f32) -> f32 {
     if len_px <= slow { 1.0 } else { (slow / len_px).powf(0.25).max(0.35) }
 }
 
+/// Brightness of a capture `age` old: full at first, easing to nothing at `glow`.
 fn glow_level(age: Duration, glow: Duration) -> f32 {
     let t = (age.as_secs_f32() / glow.as_secs_f32()).min(1.0);
     (1.0 - t).powi(2)
@@ -1828,6 +1847,8 @@ fn glow_text(d: Duration) -> String {
     if s < 1.0 { format!("{s:.1}") } else { format!("{s:.0}") }
 }
 
+/// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
+/// down to a faint outline of the whole figure.
 fn beam_level(i: usize, n: usize, head: f64) -> f32 {
     let behind = (head - i as f64 / n.max(1) as f64).rem_euclid(1.0);
     ((1.0 - behind / 0.7).max(0.0).powi(2) as f32).max(0.1)
@@ -2182,5 +2203,16 @@ mod tests {
         // The last old trace just went out: paint once more so no ghost stays on screen.
         assert!(glow_repaint_due(true, false, soon, period));
         assert!(!glow_repaint_due(false, false, late, period));
+    }
+
+    #[test]
+    fn the_pacer_always_leaves_a_pause_between_paints() {
+        let mut p = Pacer::new();
+        p.after_paint(Duration::from_millis(4));
+        assert_eq!(p.wait(), FAST - Duration::from_millis(4));
+        // A terminal slower than the floor still gets a quarter of each paint to itself.
+        p.after_paint(Duration::from_millis(400));
+        assert_eq!(p.period, SLOW_FLOOR);
+        assert_eq!(p.wait(), Duration::from_millis(100));
     }
 }
