@@ -258,6 +258,8 @@ struct App {
     peaked: [Option<Instant>; 2],
     /// Pixel output, when the terminal supports it.
     screen: Option<gfx::Screen>,
+    /// The grid last drawn, kept for reuse, with the view, size and full screen it was drawn for.
+    background: Option<((View, usize, usize, bool), Raster)>,
     tuner: Tuner,
     view: View,
     channel: usize,
@@ -307,6 +309,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         needles: Default::default(),
         peaked: [None; 2],
         screen: None,
+        background: None,
         tuner: Tuner::default(),
         view: View::Time,
         channel: 0,
@@ -412,7 +415,7 @@ impl App {
                 if glowing {
                     pacer.after_paint(started.elapsed());
                 }
-                last_paint = started;
+                last_paint = begun;
                 dirty = false;
             }
             let period = if glowing { pacer.period } else { REDRAW };
@@ -983,10 +986,23 @@ impl App {
         } else {
             let (cw, ch) = cell_pixels();
             let (w, h) = ((area.width as usize * cw) as f32, (area.height as usize * ch) as f32);
-            let moving = self.view == View::Meters || (self.view == View::Xy && self.beam);
+            let moving = moving_picture(self.view, self.beam, self.fading());
             // The terminal stretches a smaller picture to fit.
             let shrink = if moving { (MOVING_PIXELS / (w * h)).sqrt().min(1.0) } else { 1.0 };
-            let mut r = Raster::new((w * shrink) as usize, (h * shrink) as usize);
+            let size = ((w * shrink) as usize, (h * shrink) as usize);
+            let mut r = match self.view {
+                // The grid stays put, so draw it once per size and copy it.
+                View::Time | View::Xy => {
+                    let key = (self.view, size.0, size.1, self.full);
+                    if self.background.as_ref().map(|b| b.0) != Some(key) {
+                        let mut b = Raster::new(size.0, size.1);
+                        if self.view == View::Time { time_grid(&mut b) } else { xy_grid(&mut b, self.full) }
+                        self.background = Some((key, b));
+                    }
+                    self.background.as_ref().map(|b| b.1.clone()).unwrap_or_else(|| Raster::new(size.0, size.1))
+                }
+                _ => Raster::new(size.0, size.1),
+            };
             // Lines thicken with the font, so they look the same on a high density display.
             let pen = (ch as f32 / 22.0 * shrink).max(0.7);
             match self.view {
@@ -1003,16 +1019,10 @@ impl App {
         Ok(())
     }
 
+    /// Draws the traces over a background from `time_grid`.
     fn paint_time(&self, r: &mut Raster, pen: f32) {
         let (w, h) = (r.width as f32 - 1.0, r.height as f32 - 1.0);
         let at = |(x, y): (f64, f64)| (x as f32 / 10.0 * w, (5.0 - y as f32) / 10.0 * h);
-        for d in 0..=10 {
-            r.rule(at((d as f64, -5.0)), at((d as f64, 5.0)), 1.0);
-            r.rule(at((0.0, d as f64 - 5.0)), at((10.0, d as f64 - 5.0)), 1.0);
-        }
-        r.flush(GRID_COLOR);
-        r.rule(at((TRIGGER_POS * 10.0, -5.0)), at((TRIGGER_POS * 10.0, 5.0)), 1.0);
-        r.flush(AXIS_COLOR);
         for c in (0..2).filter(|&c| !self.hidden[c]) {
             // Zero volts, then the trace.
             r.rule(at((0.0, self.position[c])), at((10.0, self.position[c])), 0.5);
@@ -1028,22 +1038,11 @@ impl App {
         }
     }
 
+    /// Draws the figure over a background from `xy_grid`.
     fn paint_xy(&self, r: &mut Raster, pen: f32) {
         let (w, h) = (r.width as f32 - 1.0, r.height as f32 - 1.0);
-        // Fit a true square into the area, whatever shape the cells are.
         let side = w.min(h);
-        let at = |(x, y): (f64, f64)| (w / 2.0 + x as f32 * side / 2.0, h / 2.0 - y as f32 * side / 2.0);
-        if !self.full {
-            for d in -4..=4 {
-                let d = d as f64 / 4.0;
-                r.rule(at((d, -1.0)), at((d, 1.0)), 1.0);
-                r.rule(at((-1.0, d)), at((1.0, d)), 1.0);
-            }
-            r.flush(GRID_COLOR);
-            r.rule(at((0.0, -1.0)), at((0.0, 1.0)), 1.0);
-            r.rule(at((-1.0, 0.0)), at((1.0, 0.0)), 1.0);
-            r.flush(AXIS_COLOR);
-        }
+        let at = xy_mapper(w, h);
         if self.beam {
             let Some(frame) = self.frames.back() else { return };
             let pts: Vec<_> = self.xy_points(frame).into_iter().map(at).collect();
@@ -1743,6 +1742,53 @@ impl Dial {
 /// Brightness of part `i` of `n` when the beam is at `head`. It fades over most of a lap,
 /// down to a faint outline of the whole figure.
 /// Brightness of a capture `age` old: full on arrival, easing to nothing at `glow`.
+/// Maps X-Y coordinates from -1 to 1 onto a true square in the middle of a `w` by `h` picture,
+/// whatever shape the cells are.
+fn xy_mapper(w: f32, h: f32) -> impl Fn((f64, f64)) -> (f32, f32) + Copy {
+    let side = w.min(h);
+    move |(x, y)| (w / 2.0 + x as f32 * side / 2.0, h / 2.0 - y as f32 * side / 2.0)
+}
+
+/// The time view's graticule and trigger line, which stay the same from one repaint to the next.
+fn time_grid(r: &mut Raster) {
+    let (w, h) = (r.width as f32 - 1.0, r.height as f32 - 1.0);
+    let at = |(x, y): (f64, f64)| (x as f32 / 10.0 * w, (5.0 - y as f32) / 10.0 * h);
+    for d in 0..=10 {
+        r.rule(at((d as f64, -5.0)), at((d as f64, 5.0)), 1.0);
+        r.rule(at((0.0, d as f64 - 5.0)), at((10.0, d as f64 - 5.0)), 1.0);
+    }
+    r.flush(GRID_COLOR);
+    r.rule(at((TRIGGER_POS * 10.0, -5.0)), at((TRIGGER_POS * 10.0, 5.0)), 1.0);
+    r.flush(AXIS_COLOR);
+}
+
+/// The X-Y view's graticule and axes. Full screen has none.
+fn xy_grid(r: &mut Raster, full: bool) {
+    if full {
+        return;
+    }
+    let at = xy_mapper(r.width as f32 - 1.0, r.height as f32 - 1.0);
+    for d in -4..=4 {
+        let d = d as f64 / 4.0;
+        r.rule(at((d, -1.0)), at((d, 1.0)), 1.0);
+        r.rule(at((-1.0, d)), at((1.0, d)), 1.0);
+    }
+    r.flush(GRID_COLOR);
+    r.rule(at((0.0, -1.0)), at((0.0, 1.0)), 1.0);
+    r.rule(at((-1.0, 0.0)), at((1.0, 0.0)), 1.0);
+    r.flush(AXIS_COLOR);
+}
+
+/// Whether a view's picture changes every repaint, so it is drawn smaller to keep up.
+fn moving_picture(view: View, beam: bool, fading: bool) -> bool {
+    match view {
+        View::Meters => true,
+        View::Xy => beam || fading,
+        View::Time => fading,
+        _ => false,
+    }
+}
+
 /// Brightness of a trace segment `len_px` long, like a beam that is dimmer where it moves fast.
 /// Fast edges never drop below 0.35, so they stay visible.
 fn speed_level(len_px: f32, pen: f32) -> f32 {
@@ -2109,5 +2155,15 @@ mod tests {
         assert!(later[0] > 0.0 && later[0] < 1.0);
         assert_eq!(later[1], 1.0);
         assert_eq!(glow_levels(&arrived, t0 + Duration::from_secs(5), glow), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn fading_traces_count_as_moving_pictures() {
+        assert!(moving_picture(View::Time, false, true));
+        assert!(moving_picture(View::Xy, false, true));
+        assert!(!moving_picture(View::Time, false, false));
+        assert!(!moving_picture(View::Spectrum, false, true));
+        assert!(moving_picture(View::Meters, false, false));
+        assert!(moving_picture(View::Xy, true, false));
     }
 }

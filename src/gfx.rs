@@ -8,6 +8,7 @@ pub type Rgb = (u8, u8, u8);
 const BACKGROUND: Rgb = (13, 16, 21);
 
 /// An RGB picture with antialiased lines.
+#[derive(Clone)]
 pub struct Raster {
     pub width: usize,
     pub height: usize,
@@ -184,6 +185,23 @@ fn answered(reply: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flushed_raster_can_be_reused_as_a_background() {
+        let mut background = Raster::new(40, 30);
+        background.rule((0.0, 15.0), (39.0, 15.0), 1.0);
+        background.flush((50, 50, 50));
+        let mut reused = background.clone();
+        reused.line((5.0, 5.0), (35.0, 25.0), 1.0, 1.0);
+        reused.flush((255, 200, 0));
+
+        let mut fresh = Raster::new(40, 30);
+        fresh.rule((0.0, 15.0), (39.0, 15.0), 1.0);
+        fresh.flush((50, 50, 50));
+        fresh.line((5.0, 5.0), (35.0, 25.0), 1.0, 1.0);
+        fresh.flush((255, 200, 0));
+        assert_eq!(reused.data, fresh.data);
+    }
 
     #[test]
     fn lines_are_continuous_and_thin() {
