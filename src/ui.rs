@@ -360,6 +360,7 @@ impl App {
         let mut painted = Rect::default();
         let mut pacer = Pacer::new();
         let mut last_paint = Instant::now();
+        let mut was_glowing = false;
         loop {
             let begun = Instant::now();
             let (before, was_running, was_generator, was_sweep) = (self.settings.clone(), self.running, self.generator, self.sweep);
@@ -393,7 +394,7 @@ impl App {
                 View::Xy => self.beam && !self.frames.is_empty(),
                 _ => false,
             };
-            dirty |= glowing && last_paint.elapsed() >= pacer.period;
+            dirty |= glow_repaint_due(std::mem::replace(&mut was_glowing, glowing), glowing, last_paint.elapsed(), pacer.period);
             let mut area = Rect::default();
             term.draw(|f| area = self.draw(f))?;
             // The text cells under the picture stay blank, so ratatui never rewrites them. When
@@ -1779,6 +1780,12 @@ fn xy_grid(r: &mut Raster, full: bool) {
     r.flush(AXIS_COLOR);
 }
 
+/// Whether a fading picture needs repainting: each period while it fades, and once more when
+/// the last old trace has gone, so no dim ghost is left on screen.
+fn glow_repaint_due(was_glowing: bool, glowing: bool, since_last: Duration, period: Duration) -> bool {
+    (glowing && since_last >= period) || (was_glowing && !glowing)
+}
+
 /// Whether a view's picture changes every repaint, so it is drawn smaller to keep up.
 fn moving_picture(view: View, beam: bool, fading: bool) -> bool {
     match view {
@@ -2165,5 +2172,15 @@ mod tests {
         assert!(!moving_picture(View::Spectrum, false, true));
         assert!(moving_picture(View::Meters, false, false));
         assert!(moving_picture(View::Xy, true, false));
+    }
+
+    #[test]
+    fn the_picture_is_repainted_once_more_when_the_fade_ends() {
+        let (period, soon, late) = (FAST, Duration::from_millis(5), Duration::from_millis(20));
+        assert!(glow_repaint_due(true, true, late, period));
+        assert!(!glow_repaint_due(true, true, soon, period));
+        // The last old trace just went out: paint once more so no ghost stays on screen.
+        assert!(glow_repaint_due(true, false, soon, period));
+        assert!(!glow_repaint_due(false, false, late, period));
     }
 }
