@@ -182,6 +182,56 @@ pub fn smooth(v: &[f32], step: f32) -> Vec<f32> {
         .collect()
 }
 
+/// Where `v` next rises through its middle at or after sample `start`, as samples after
+/// `start` within one `period`. The wave must dip a tenth of the way to its lowest point
+/// first, so noise near the middle doesn't count as a crossing. None for a flat signal.
+pub fn crossing_phase(v: &[f32], start: f64, period: f64) -> Option<f64> {
+    let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &x| (lo.min(x), hi.max(x)));
+    let (mid, hysteresis) = ((lo + hi) / 2.0, (hi - lo) / 20.0);
+    if hi - lo < 1e-6 {
+        return None;
+    }
+    let mut armed = false;
+    for (i, w) in v.windows(2).enumerate() {
+        armed |= w[0] < mid - hysteresis;
+        if armed && w[0] < mid && w[1] >= mid {
+            let x = i as f64 + ((mid - w[0]) / (w[1] - w[0])) as f64;
+            if x >= start {
+                return Some((x - start).rem_euclid(period));
+            }
+            armed = false;
+        }
+    }
+    None
+}
+
+/// `d` moved into the half period either side of zero.
+pub fn wrap_half(d: f64, period: f64) -> f64 {
+    let w = d.rem_euclid(period);
+    if w > period / 2.0 { w - period } else { w }
+}
+
+/// `v` moved `d` samples later, read between samples where needed. Samples moved past
+/// either end come from one `period` further in, so a steady wave stays whole.
+pub fn shift_periodic(v: &[f32], d: f64, period: f64) -> Vec<f32> {
+    let last = v.len().saturating_sub(1) as f64;
+    (0..v.len())
+        .map(|i| {
+            let mut x = i as f64 - d;
+            while x < 0.0 && period > 0.0 {
+                x += period;
+            }
+            while x > last && period > 0.0 {
+                x -= period;
+            }
+            let x = x.clamp(0.0, last);
+            let (j, t) = (x.floor() as usize, (x - x.floor()) as f32);
+            let next = v[(j + 1).min(v.len() - 1)];
+            v[j] + (next - v[j]) * t
+        })
+        .collect()
+}
+
 /// Hann-windowed amplitude spectrum in dB relative to 1 V peak. Bin 0 is DC.
 /// The input length must be a power of two.
 pub fn spectrum(v: &[f32]) -> Vec<f32> {
@@ -216,6 +266,38 @@ pub fn spectrum(v: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sine with a 20-sample period that rises through zero at 3.25, 23.25 and so on.
+    fn rising_sine() -> Vec<f32> {
+        (0..200).map(|i| (2.0 * PI * (i as f32 - 3.25) / 20.0).sin() * 4.0).collect()
+    }
+
+    #[test]
+    fn the_crossing_phase_is_where_the_wave_rises_through_its_middle() {
+        let v = rising_sine();
+        assert!((crossing_phase(&v, 0.0, 20.0).unwrap() - 3.25).abs() < 0.05);
+        // From sample 10, the next rising crossing is 23.25, which is 13.25 later.
+        assert!((crossing_phase(&v, 10.0, 20.0).unwrap() - 13.25).abs() < 0.05);
+        assert_eq!(crossing_phase(&[1.0; 100], 0.0, 20.0), None);
+    }
+
+    #[test]
+    fn drift_wraps_to_the_nearest_half_period() {
+        assert_eq!(wrap_half(3.0, 20.0), 3.0);
+        assert_eq!(wrap_half(15.0, 20.0), -5.0);
+        assert_eq!(wrap_half(-12.0, 20.0), 8.0);
+    }
+
+    #[test]
+    fn a_shifted_wave_stays_whole_to_both_edges() {
+        let v = rising_sine();
+        let out = shift_periodic(&v, 2.5, 20.0);
+        assert_eq!(out.len(), v.len());
+        for (i, &y) in out.iter().enumerate() {
+            let want = (2.0 * PI * (i as f32 - 2.5 - 3.25) / 20.0).sin() * 4.0;
+            assert!((y - want).abs() < 0.2, "sample {i}: {y} against {want}");
+        }
+    }
 
     fn sine(freq: f32, amp: f32, phase: f32) -> Vec<f32> {
         (0..1024).map(|i| amp * (2.0 * PI * freq * i as f32 / 1024.0 + phase).sin()).collect()

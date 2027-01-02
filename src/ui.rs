@@ -17,6 +17,7 @@ use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Context, Line as Stroke, Points};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -81,6 +82,8 @@ const GLOW: [Duration; 5] = [
 ];
 /// Most captures kept, whatever the glow time.
 const KEPT: usize = 100;
+/// Extra traces drawn behind a sliding picture, spread over the glow time.
+const TRAIL: usize = 4;
 /// Full-scale choices for the X-Y view, in volts from the centre.
 const XY_FULL: [f64; 12] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 25.0];
 /// Level meters run from minus this to plus this.
@@ -277,6 +280,8 @@ struct App {
     position: [f64; 2],
     /// Index into `GLOW` for the X-Y view, and for the others.
     persist: [usize; 2],
+    /// Whether the picture slides between captures, in the X-Y view and in the others.
+    interp: [bool; 2],
     hidden: [bool; 2],
     running: bool,
     /// Set while a single shot is armed. Holds the auto setting to put back afterwards.
@@ -327,6 +332,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         channel: 0,
         position: [0.0; 2],
         persist: [1, 0],
+        interp: [true, false],
         hidden: [false; 2],
         running: true,
         single: None,
@@ -401,7 +407,7 @@ impl App {
             for n in &mut self.needles {
                 swung |= n.step(seconds);
             }
-            let glowing = self.screen.is_some() && matches!(self.view, View::Time | View::Xy) && self.fading();
+            let glowing = self.screen.is_some() && matches!(self.view, View::Time | View::Xy) && self.animating();
             dirty |= match self.view {
                 View::Meters => swung,
                 View::Xy => self.beam && !self.frames.is_empty(),
@@ -836,6 +842,10 @@ impl App {
                 let p = &mut self.persist[(self.view != View::Xy) as usize];
                 *p = (*p + 1) % GLOW.len();
             },
+            KeyCode::Char('i') => {
+                let i = &mut self.interp[(self.view != View::Xy) as usize];
+                *i = !*i;
+            }
             KeyCode::Char('f') => self.fit(),
             KeyCode::Char('w') => match self.save() {
                 Ok(name) => self.say(format!("saved {name}")),
@@ -948,8 +958,8 @@ impl App {
             (_, View::Response) => "? hide keys  tab view  z full screen  enter start or stop sweep  ←→ range  x clear  g generator  w save  q quit",
             (false, _) => "? keys  tab view  z full  g generator  f fit  s single  space stop  q quit",
             (_, View::Tuner) => "? hide keys  tab view  z full screen  a/b channel  ↑↓ volts  enter record octave  x clear  space stop  w save table  q quit",
-            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  p glow  g generator  space stop  w save  q quit",
-            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p glow  g generator  space stop  w save  q quit",
+            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  i interp  p glow  g generator  space stop  w save  q quit",
+            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  i interp  p glow  g generator  space stop  w save  q quit",
         };
         // Non-breaking spaces keep each key beside its label when the line wraps.
         let keys = keys.replace("  ", "\n").replace(' ', "\u{a0}").replace('\n', "  ");
@@ -1016,7 +1026,7 @@ impl App {
         } else {
             let (cw, ch) = cell_pixels();
             let (w, h) = ((area.width as usize * cw) as f32, (area.height as usize * ch) as f32);
-            let moving = moving_picture(self.view, self.beam, self.fading());
+            let moving = moving_picture(self.view, self.beam, self.animating());
             // The terminal stretches a smaller picture to fit.
             let shrink = if moving { (MOVING_PIXELS / (w * h)).sqrt().min(1.0) } else { 1.0 };
             let size = ((w * shrink) as usize, (h * shrink) as usize);
@@ -1058,7 +1068,7 @@ impl App {
             r.rule(at((0.0, self.position[c])), at((10.0, self.position[c])), 0.5);
             r.flush(COLORS[c]);
             for (frame, level) in self.history() {
-                let pts: Vec<_> = self.time_points(frame, c).map(at).collect();
+                let pts: Vec<_> = self.time_points(&frame, c).map(at).collect();
                 for p in pts.windows(2) {
                     let length = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
                     r.line(p[0], p[1], pen, level * speed_level(length, pen));
@@ -1075,7 +1085,7 @@ impl App {
         let at = xy_mapper(w, h);
         if self.beam {
             let Some(frame) = self.frames.back() else { return };
-            let pts: Vec<_> = self.xy_points(frame).into_iter().map(at).collect();
+            let pts: Vec<_> = self.xy_points(&frame).into_iter().map(at).collect();
             let head = self.beam_head();
             for (i, p) in pts.windows(2).enumerate() {
                 r.line(p[0], p[1], pen, beam_level(i, pts.len() - 1, head));
@@ -1090,7 +1100,7 @@ impl App {
             return;
         }
         for (frame, level) in self.history() {
-            let pts: Vec<_> = self.xy_points(frame).into_iter().map(at).collect();
+            let pts: Vec<_> = self.xy_points(&frame).into_iter().map(at).collect();
             for p in pts.windows(2) {
                 // A real beam is dimmer where it moves fast. This keeps jumps from hiding the figure.
                 let length = (p[1].0 - p[0].0).hypot(p[1].1 - p[0].1);
@@ -1197,7 +1207,7 @@ impl App {
                 }
             )
             .into(),
-            format!("  glow {} s", glow_text(self.glow())).into(),
+            format!("  glow {} s{}", glow_text(self.glow()), if self.interpolating() { "  interp" } else { "" }).into(),
         ];
         if self.sweep.is_some() {
             spans.push("  gen sweep".yellow());
@@ -1273,10 +1283,56 @@ impl App {
     }
 
     /// Recent frames, oldest first, each with a brightness from its age.
-    fn history(&self) -> impl Iterator<Item = (&Frame, f32)> {
+    fn history(&self) -> Vec<(Cow<'_, Frame>, f32)> {
         debug_assert_eq!(self.frames.len(), self.arrived.len(), "each frame needs its arrival time");
+        if let Some(shown) = self.in_between() {
+            return shown;
+        }
         let levels = glow_levels(&self.arrived, Instant::now(), self.glow());
-        self.frames.iter().zip(levels).filter(|&(_, level)| level > 0.0)
+        self.frames.iter().map(Cow::Borrowed).zip(levels).filter(|&(_, level)| level > 0.0).collect()
+    }
+
+    /// Whether the picture slides between captures in this view.
+    fn interpolating(&self) -> bool {
+        self.interp[(self.view != View::Xy) as usize]
+            && matches!(self.view, View::Time | View::Xy)
+            && self.running
+            && self.frames.len() >= 2
+    }
+
+    /// The picture between the last two captures, running one capture behind, with a trail
+    /// of the same motion fading behind it. None when not interpolating.
+    fn in_between(&self) -> Option<Vec<(Cow<'_, Frame>, f32)>> {
+        if !self.interpolating() {
+            return None;
+        }
+        let n = self.frames.len();
+        let (older, newer) = (&self.frames[n - 2], &self.frames[n - 1]);
+        if older.settings.timebase != newer.settings.timebase {
+            return None;
+        }
+        let gap = self.arrived[n - 1].saturating_duration_since(self.arrived[n - 2]).as_secs_f64().max(1e-3);
+        let since = self.arrived[n - 1].elapsed().as_secs_f64();
+        let freqs = [self.measures[0].freq, self.measures[1].freq];
+        let step = self.glow().as_secs_f64() / (TRAIL + 1) as f64;
+        Some(
+            (0..=TRAIL)
+                .rev()
+                .filter_map(|k| {
+                    let t = since - k as f64 * step;
+                    (k == 0 || t >= 0.0).then(|| {
+                        let level = if k == 0 { 1.0 } else { glow_level(Duration::from_secs_f64(k as f64 * step), self.glow()) };
+                        (Cow::Owned(between(older, newer, freqs, (t / gap).clamp(0.0, 1.0))), level)
+                    })
+                })
+                .filter(|(_, level)| *level > 0.0)
+                .collect(),
+        )
+    }
+
+    /// Whether the picture changes without new data: a trace fading, or sliding between captures.
+    fn animating(&self) -> bool {
+        self.fading() || self.interpolating()
     }
 
     /// Whether an older capture is still fading, so the picture changes without new data.
@@ -1293,7 +1349,7 @@ impl App {
                 grid(ctx);
                 for (frame, level) in self.history() {
                     for c in (0..2).filter(|&c| !self.hidden[c]) {
-                        polyline(ctx, self.time_points(frame, c), rgb(COLORS[c], level));
+                        polyline(ctx, self.time_points(&frame, c), rgb(COLORS[c], level));
                     }
                 }
             });
@@ -1347,7 +1403,7 @@ impl App {
                 }
                 _ => {
                     for (frame, level) in self.history() {
-                        polyline(ctx, self.xy_points(frame).into_iter(), rgb(XY_COLOR, level));
+                        polyline(ctx, self.xy_points(&frame).into_iter(), rgb(XY_COLOR, level));
                     }
                 }
             }
@@ -1854,6 +1910,29 @@ fn glow_levels(arrived: &VecDeque<Instant>, now: Instant, glow: Duration) -> Vec
         .collect()
 }
 
+/// `older` slid a fraction `t` of the way towards `newer`: each channel with a known
+/// frequency moves by that fraction of its drift between the two captures. The samples are
+/// all from `older`; only where they sit in time is worked out.
+fn between(older: &Frame, newer: &Frame, freqs: [Option<f64>; 2], t: f64) -> Frame {
+    let mut out = older.clone();
+    for c in 0..2 {
+        let Some(freq) = freqs[c] else { continue };
+        let period = older.settings.rate() / freq;
+        if !(period.is_finite() && period > 2.0) {
+            continue;
+        }
+        let phases = (
+            dsp::crossing_phase(&older.volts[c], older.trigger, period),
+            dsp::crossing_phase(&newer.volts[c], newer.trigger, period),
+        );
+        if let (Some(from), Some(to)) = phases {
+            let drift = dsp::wrap_half(to - from, period);
+            out.volts[c] = dsp::shift_periodic(&older.volts[c], t * drift, period);
+        }
+    }
+    out
+}
+
 /// How many of `times` fall within the second before `now`.
 fn recent_rate(times: &VecDeque<Instant>, now: Instant) -> f64 {
     times.iter().filter(|&&t| now.saturating_duration_since(t) < Duration::from_secs(1)).count() as f64
@@ -2241,5 +2320,41 @@ mod tests {
         // 40 of the 50 paints fall within the last second.
         assert_eq!(recent_rate(&times, now), 40.0);
         assert_eq!(recent_rate(&VecDeque::new(), now), 0.0);
+    }
+
+    /// A capture of two sines, A with a 40-sample period and B with 30, B delayed by `b_delay`.
+    fn capture(b_delay: f64) -> Frame {
+        let wave = |period: f64, delay: f64| -> Vec<f32> {
+            (0..DEPTH).map(|i| ((i as f64 - delay) * std::f64::consts::TAU / period).sin() as f32 * 4.0).collect()
+        };
+        Frame {
+            volts: [wave(40.0, 0.0), wave(30.0, b_delay)],
+            clipped: [false; 2],
+            settings: Settings::default(),
+            trigger: 100.0,
+            triggered: true,
+        }
+    }
+
+    #[test]
+    fn an_in_between_frame_slides_from_one_capture_towards_the_next() {
+        let (older, newer) = (capture(0.0), capture(6.0));
+        let rate = older.settings.rate();
+        let freqs = [Some(rate / 40.0), Some(rate / 30.0)];
+        let phase = |f: &Frame| dsp::crossing_phase(&f.volts[1], f.trigger, 30.0).unwrap();
+        let at = |t: f64| phase(&between(&older, &newer, freqs, t));
+        assert!((at(0.0) - phase(&older)).abs() < 0.1);
+        assert!((at(1.0) - phase(&newer)).abs() < 0.1);
+        assert!((at(0.5) - (phase(&older) + 3.0)).abs() < 0.1);
+        // A doesn't drift, so it stays put.
+        assert_eq!(between(&older, &newer, freqs, 0.5).volts[0].len(), DEPTH);
+        let a_phase = dsp::crossing_phase(&between(&older, &newer, freqs, 0.5).volts[0], 100.0, 40.0).unwrap();
+        assert!((a_phase - dsp::crossing_phase(&older.volts[0], 100.0, 40.0).unwrap()).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_channel_without_a_frequency_is_not_moved() {
+        let (older, newer) = (capture(0.0), capture(6.0));
+        assert_eq!(between(&older, &newer, [None, None], 0.5).volts, older.volts);
     }
 }
