@@ -211,6 +211,13 @@ pub fn wrap_half(d: f64, period: f64) -> f64 {
     if w > period / 2.0 { w - period } else { w }
 }
 
+/// The move from phase `from` to phase `to` that comes nearest `expected`. Phases only say
+/// where a wave is within one period, so the whole periods come from the expected slip.
+pub fn unwrap_drift(from: f64, to: f64, period: f64, expected: f64) -> f64 {
+    let d = to - from;
+    d + ((expected - d) / period).round() * period
+}
+
 /// `v` moved `d` samples later, read between samples where needed. Samples moved past
 /// either end come from one `period` further in, so a steady wave stays whole.
 pub fn shift_periodic(v: &[f32], d: f64, period: f64) -> Vec<f32> {
@@ -279,6 +286,15 @@ mod tests {
         // From sample 10, the next rising crossing is 23.25, which is 13.25 later.
         assert!((crossing_phase(&v, 10.0, 20.0).unwrap() - 13.25).abs() < 0.05);
         assert_eq!(crossing_phase(&[1.0; 100], 0.0, 20.0), None);
+    }
+
+    #[test]
+    fn drift_follows_the_expected_slip_past_half_a_period() {
+        // Measured 0 then 10.72 in a 20-sample period, while the frequencies say about -10.7:
+        // the wave slipped back 0.54 of a period, not forward 0.46.
+        assert!((unwrap_drift(0.0, 10.72, 20.0, -10.7) - -9.28).abs() < 1e-9);
+        assert!((unwrap_drift(0.0, 10.72, 20.0, 30.0) - 30.72).abs() < 1e-9);
+        assert!((unwrap_drift(5.0, 7.0, 20.0, 0.0) - 2.0).abs() < 1e-9);
     }
 
     #[test]
