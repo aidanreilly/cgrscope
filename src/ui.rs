@@ -288,6 +288,8 @@ struct App {
     status: Option<(String, Instant)>,
     lost: Option<String>,
     fps: f64,
+    /// When recent pictures were sent, for the repaint rate.
+    paints: VecDeque<Instant>,
     last_frame: Option<Instant>,
 }
 
@@ -334,6 +336,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         status: None,
         lost: None,
         fps: 0.0,
+        paints: VecDeque::new(),
         last_frame: None,
     };
     app.show(view);
@@ -430,6 +433,10 @@ impl App {
                     pacer.after_paint(frame_start.elapsed());
                 }
                 last_paint_end = Instant::now();
+                self.paints.push_back(last_paint_end);
+                while self.paints.front().is_some_and(|&t| last_paint_end - t >= Duration::from_secs(1)) {
+                    self.paints.pop_front();
+                }
                 dirty = false;
             }
             if synced {
@@ -1197,7 +1204,13 @@ impl App {
         } else if self.generator.on {
             spans.push(format!("  gen {}", self.generator_text()).yellow());
         }
-        spans.push(format!("  {:.1} fps  {}", self.fps, self.name).dark_gray());
+        // Captures come from the scope; pictures are the repaints you see.
+        let rates = if self.screen.is_some() {
+            format!("  {:.1} cap/s  {:.0} fps", self.fps, recent_rate(&self.paints, Instant::now()))
+        } else {
+            format!("  {:.1} cap/s", self.fps)
+        };
+        spans.push(format!("{rates}  {}", self.name).dark_gray());
         spans.extend(self.message());
         Paragraph::new(Line::from(spans))
     }
@@ -1841,6 +1854,11 @@ fn glow_levels(arrived: &VecDeque<Instant>, now: Instant, glow: Duration) -> Vec
         .collect()
 }
 
+/// How many of `times` fall within the second before `now`.
+fn recent_rate(times: &VecDeque<Instant>, now: Instant) -> f64 {
+    times.iter().filter(|&&t| now.saturating_duration_since(t) < Duration::from_secs(1)).count() as f64
+}
+
 /// A glow time for the status line: 0.2, 0.5, 1, 2 or 5.
 fn glow_text(d: Duration) -> String {
     let s = d.as_secs_f32();
@@ -2214,5 +2232,14 @@ mod tests {
         p.after_paint(Duration::from_millis(400));
         assert_eq!(p.period, SLOW_FLOOR);
         assert_eq!(p.wait(), Duration::from_millis(100));
+    }
+
+    #[test]
+    fn the_paint_rate_counts_paints_in_the_last_second() {
+        let now = Instant::now();
+        let times: VecDeque<_> = (0..50).map(|i| now - Duration::from_millis(i * 25)).collect();
+        // 40 of the 50 paints fall within the last second.
+        assert_eq!(recent_rate(&times, now), 40.0);
+        assert_eq!(recent_rate(&VecDeque::new(), now), 0.0);
     }
 }
