@@ -87,6 +87,9 @@ fn main() -> Result<()> {
 fn probe(name: &str, dev: &mut Device) -> Result<()> {
     println!("port      {name}\nidentity  {}", dev.ident);
     println!("offsets   A high/low {:?}, B high/low {:?} counts", dev.offsets().0[0], dev.offsets().0[1]);
+    if let Some(ms) = device::latency_timer_ms(name) {
+        println!("latency   {ms} ms USB latency timer{}", if ms > 1 { ", so each capture waits longer" } else { "" });
+    }
     let s = Settings::default();
     let start = Instant::now();
     let frame = dev.capture(&s, &mut || false)?.expect("probe is never interrupted");

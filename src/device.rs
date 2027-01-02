@@ -332,9 +332,13 @@ pub fn connect(port: Option<&str>, pace: Duration) -> Result<(String, Device)> {
         let opened = serialport::new(&name, BAUD)
             .flow_control(serialport::FlowControl::Hardware)
             .timeout(Duration::from_millis(20))
-            .open();
+            .open_native();
         let result = match opened {
-            Ok(p) => Device::open(Box::new(p), pace),
+            Ok(p) => {
+                // Best effort: without it, captures still work, just a little slower.
+                let _ = set_low_latency(std::os::fd::AsRawFd::as_raw_fd(&p));
+                Device::open(Box::new(p), pace)
+            }
             Err(e) => Err(e.into()),
         };
         match result {
@@ -348,9 +352,73 @@ pub fn connect(port: Option<&str>, pace: Duration) -> Result<(String, Device)> {
     )
 }
 
+/// The FTDI adapter's latency timer for `port`, such as /dev/ttyUSB0, if it has one.
+pub fn latency_timer_ms(port: &str) -> Option<u32> {
+    let tty = std::path::Path::new(port).file_name()?.to_str()?;
+    let text = std::fs::read_to_string(format!("/sys/class/tty/{tty}/device/latency_timer")).ok()?;
+    text.trim().parse().ok()
+}
+
+/// `struct serial_struct` from linux/serial.h, for TIOCGSERIAL and TIOCSSERIAL.
+#[repr(C)]
+#[derive(Default)]
+struct SerialStruct {
+    kind: libc::c_int,
+    line: libc::c_int,
+    port: libc::c_uint,
+    irq: libc::c_int,
+    flags: libc::c_int,
+    xmit_fifo_size: libc::c_int,
+    custom_divisor: libc::c_int,
+    baud_base: libc::c_int,
+    close_delay: libc::c_ushort,
+    io_type: libc::c_char,
+    reserved_char: [libc::c_char; 1],
+    hub6: libc::c_int,
+    closing_wait: libc::c_ushort,
+    closing_wait2: libc::c_ushort,
+    iomem_base: usize,
+    iomem_reg_shift: libc::c_ushort,
+    port_high: libc::c_uint,
+    iomap_base: libc::c_ulong,
+}
+
+/// ASYNC_LOW_LATENCY from linux/tty_flags.h.
+const ASYNC_LOW_LATENCY: libc::c_int = 1 << 13;
+
+/// Asks the serial driver for low latency. The FTDI adapter otherwise holds short replies,
+/// like the capture's address, for its 16 ms latency timer; `ftdi_sio` drops that to 1 ms.
+/// Any user who can open the port may set this flag.
+fn set_low_latency(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let mut ss = SerialStruct::default();
+    // SAFETY: TIOCGSERIAL fills a serial_struct, which SerialStruct matches.
+    if unsafe { libc::ioctl(fd, libc::TIOCGSERIAL, &mut ss) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    ss.flags |= ASYNC_LOW_LATENCY;
+    // SAFETY: as above; TIOCSSERIAL only reads the struct.
+    if unsafe { libc::ioctl(fd, libc::TIOCSSERIAL, &ss) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latency_is_unknown_for_a_port_without_a_timer() {
+        assert_eq!(latency_timer_ms("/dev/null"), None);
+        assert_eq!(latency_timer_ms("demo"), None);
+    }
+
+    #[test]
+    fn low_latency_fails_cleanly_on_something_that_is_not_a_serial_port() {
+        use std::os::fd::AsRawFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(set_low_latency(f.as_raw_fd()).is_err());
+    }
     use crate::{dsp, fake::Fake};
 
     fn device() -> Device {
