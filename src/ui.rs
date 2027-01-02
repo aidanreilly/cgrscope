@@ -82,8 +82,6 @@ const GLOW: [Duration; 5] = [
 ];
 /// Most captures kept, whatever the glow time.
 const KEPT: usize = 100;
-/// Extra traces drawn behind a sliding picture, spread over the glow time.
-const TRAIL: usize = 4;
 /// Full-scale choices for the X-Y view, in volts from the centre.
 const XY_FULL: [f64; 12] = [0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 15.0, 25.0];
 /// Level meters run from minus this to plus this.
@@ -278,10 +276,8 @@ struct App {
     channel: usize,
     /// Vertical trace positions, in divisions.
     position: [f64; 2],
-    /// Index into `GLOW` for the X-Y view, and for the others.
-    persist: [usize; 2],
-    /// Whether the picture slides between captures, in the X-Y view and in the others.
-    interp: [bool; 2],
+    /// Index into `GLOW`. The X-Y view doesn't glow.
+    persist: usize,
     hidden: [bool; 2],
     running: bool,
     /// Set while a single shot is armed. Holds the auto setting to put back afterwards.
@@ -331,8 +327,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         view: View::Time,
         channel: 0,
         position: [0.0; 2],
-        persist: [2, 0],
-        interp: [true, false],
+        persist: 0,
         hidden: [false; 2],
         running: true,
         single: None,
@@ -838,13 +833,9 @@ impl App {
                     Source::External => Source::A,
                 }
             }
-            KeyCode::Char('p') => {
-                let p = &mut self.persist[(self.view != View::Xy) as usize];
-                *p = (*p + 1) % GLOW.len();
-            },
-            KeyCode::Char('i') => {
-                let i = &mut self.interp[(self.view != View::Xy) as usize];
-                *i = !*i;
+            // The X-Y view morphs between captures instead of glowing.
+            KeyCode::Char('p') if self.view != View::Xy => {
+                self.persist = (self.persist + 1) % GLOW.len();
             }
             KeyCode::Char('f') => self.fit(),
             KeyCode::Char('w') => match self.save() {
@@ -958,8 +949,8 @@ impl App {
             (_, View::Response) => "? hide keys  tab view  z full screen  enter start or stop sweep  ←→ range  x clear  g generator  w save  q quit",
             (false, _) => "? keys  tab view  z full  g generator  f fit  s single  space stop  q quit",
             (_, View::Tuner) => "? hide keys  tab view  z full screen  a/b channel  ↑↓ volts  enter record octave  x clear  space stop  w save table  q quit",
-            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  i interp  p glow  g generator  space stop  w save  q quit",
-            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  i interp  p glow  g generator  space stop  w save  q quit",
+            (_, View::Xy) => "? hide keys  tab view  z full screen  ←→ time  ↑↓ scale  v beam  d one input  a/b channel  [ ] level  t source  e edge  m mode  s single  f auto  g generator  space stop  w save  q quit",
+            _ => "? hide keys  tab view  z full screen  ←→ time  ↑↓ volts  a/b channel  h hide  j/k move  [ ] level  t source  e edge  m mode  s single  f fit  p glow  g generator  space stop  w save  q quit",
         };
         // Non-breaking spaces keep each key beside its label when the line wraps.
         let keys = keys.replace("  ", "\n").replace(' ', "\u{a0}").replace('\n', "  ");
@@ -1207,7 +1198,7 @@ impl App {
                 }
             )
             .into(),
-            format!("  glow {} s{}", glow_text(self.glow()), if !self.interpolating() { "" } else if self.slide_too_fast() { "  interp: too fast" } else { "  interp" }).into(),
+            if self.view == View::Xy { "".into() } else { format!("  glow {} s", glow_text(self.glow())).into() },
         ];
         if self.sweep.is_some() {
             spans.push("  gen sweep".yellow());
@@ -1279,30 +1270,32 @@ impl App {
 
     /// How long a capture glows in the current view.
     fn glow(&self) -> Duration {
-        GLOW[self.persist[(self.view != View::Xy) as usize]]
+        GLOW[self.persist]
     }
 
     /// Recent frames, oldest first, each with a brightness from its age.
     fn history(&self) -> Vec<(Cow<'_, Frame>, f32)> {
         debug_assert_eq!(self.frames.len(), self.arrived.len(), "each frame needs its arrival time");
-        if let Some(shown) = self.in_between() {
-            return shown;
+        if self.view == View::Xy {
+            // One sharp figure: the morph between captures, or the newest when stopped.
+            return match self.in_between() {
+                Some(f) => vec![(Cow::Owned(f), 1.0)],
+                None => self.frames.back().map(|f| (Cow::Borrowed(f), 1.0)).into_iter().collect(),
+            };
         }
         let levels = glow_levels(&self.arrived, Instant::now(), self.glow());
         self.frames.iter().map(Cow::Borrowed).zip(levels).filter(|&(_, level)| level > 0.0).collect()
     }
 
-    /// Whether the picture slides between captures in this view.
+    /// Whether the X-Y figure morphs between captures: while running, once there are two.
     fn interpolating(&self) -> bool {
-        self.interp[(self.view != View::Xy) as usize]
-            && matches!(self.view, View::Time | View::Xy)
-            && self.running
-            && self.frames.len() >= 2
+        self.view == View::Xy && self.running && self.frames.len() >= 2
     }
 
-    /// What sliding between the last two captures needs: the gap between them in seconds,
-    /// the frequencies, and how each channel should move. None when not interpolating.
-    fn slide(&self) -> Option<(f64, [Option<f64>; 2], [Option<Slip>; 2])> {
+    /// The X-Y figure between the last two captures, running one capture behind: the older
+    /// capture's samples moved part of the way to where the newer capture has them, by the
+    /// smallest change that reaches the newer figure. None when not interpolating.
+    fn in_between(&self) -> Option<Frame> {
         if !self.interpolating() {
             return None;
         }
@@ -1312,55 +1305,20 @@ impl App {
             return None;
         }
         let gap = self.arrived[n - 1].saturating_duration_since(self.arrived[n - 2]).as_secs_f64().max(1e-3);
+        let t = (self.arrived[n - 1].elapsed().as_secs_f64() / gap).clamp(0.0, 1.0);
         let freqs = [self.measures[0].freq, self.measures[1].freq];
         let trigger = match newer.settings.source {
             Source::A => Some(0),
             Source::B => Some(1),
             Source::External => None,
         };
-        let slips = if older.triggered && newer.triggered {
-            slips(freqs, trigger, older.settings.rate(), gap, self.view == View::Xy)
-        } else {
-            [None; 2]
-        };
-        Some((gap, freqs, slips))
-    }
-
-    /// Whether the figure changes too fast between captures to slide, so only the glow shows.
-    fn slide_too_fast(&self) -> bool {
-        self.slide().is_some_and(|(_, _, slips)| too_fast(&slips))
-    }
-
-    /// The picture between the last two captures, running one capture behind, with a trail
-    /// of the same motion fading behind it. None when not interpolating, or when the figure
-    /// changes more than the captures can show.
-    fn in_between(&self) -> Option<Vec<(Cow<'_, Frame>, f32)>> {
-        let (gap, freqs, slips) = self.slide()?;
-        if too_fast(&slips) {
-            return None;
-        }
-        let n = self.frames.len();
-        let (older, newer) = (&self.frames[n - 2], &self.frames[n - 1]);
-        let since = self.arrived[n - 1].elapsed().as_secs_f64();
-        let step = self.glow().as_secs_f64() / (TRAIL + 1) as f64;
-        Some(
-            (0..=TRAIL)
-                .rev()
-                .filter_map(|k| {
-                    let t = since - k as f64 * step;
-                    (k == 0 || t >= 0.0).then(|| {
-                        let level = if k == 0 { 1.0 } else { glow_level(Duration::from_secs_f64(k as f64 * step), self.glow()) };
-                        (Cow::Owned(between(older, newer, freqs, slips, (t / gap).clamp(0.0, 1.0))), level)
-                    })
-                })
-                .filter(|(_, level)| *level > 0.0)
-                .collect(),
-        )
+        let steps = if older.triggered && newer.triggered { figure_steps(freqs, trigger, older.settings.rate()) } else { [None; 2] };
+        Some(between(older, newer, freqs, steps, t))
     }
 
     /// Whether the picture changes without new data: a trace fading, or sliding between captures.
     fn animating(&self) -> bool {
-        self.fading() || self.interpolating()
+        if self.view == View::Xy { self.interpolating() } else { self.fading() }
     }
 
     /// Whether an older capture is still fading, so the picture changes without new data.
@@ -1943,17 +1901,9 @@ fn glow_levels(arrived: &VecDeque<Instant>, now: Instant, glow: Duration) -> Vec
 }
 
 /// `older` slid a fraction `t` of the way towards `newer`: each channel with a known
-/// frequency moves by that fraction of its drift between the two captures, guided by `slips`
-/// where known. The samples are all from `older`; only where they sit in time is worked out.
-/// What the frequencies say about one channel's move between captures: moves of whole
-/// `step`s don't change the picture, and the rest should come near `expected` samples.
-#[derive(Clone, Copy, Debug)]
-struct Slip {
-    step: f64,
-    expected: f64,
-}
-
-fn between(older: &Frame, newer: &Frame, freqs: [Option<f64>; 2], slips: [Option<Slip>; 2], t: f64) -> Frame {
+/// frequency moves by that fraction of its drift between the two captures, by the smallest
+/// move that lands on a whole `steps` from where the newer capture has it. The samples are all from `older`; only where they sit in time is worked out.
+fn between(older: &Frame, newer: &Frame, freqs: [Option<f64>; 2], steps: [Option<f64>; 2], t: f64) -> Frame {
     let mut out = older.clone();
     for c in 0..2 {
         let Some(freq) = freqs[c] else { continue };
@@ -1966,8 +1916,8 @@ fn between(older: &Frame, newer: &Frame, freqs: [Option<f64>; 2], slips: [Option
             dsp::crossing_phase(&newer.volts[c], newer.trigger, period),
         );
         if let (Some(from), Some(to)) = phases {
-            let drift = match slips[c] {
-                Some(s) => dsp::unwrap_drift(from, to, s.step, s.expected),
+            let drift = match steps[c] {
+                Some(step) => dsp::unwrap_drift(from, to, step, 0.0),
                 None => dsp::wrap_half(to - from, period),
             };
             out.volts[c] = dsp::shift_periodic(&older.volts[c], t * drift, period);
@@ -1976,31 +1926,21 @@ fn between(older: &Frame, newer: &Frame, freqs: [Option<f64>; 2], slips: [Option
     out
 }
 
-/// How each channel should move between two triggered captures `gap` seconds apart.
-/// Against the trigger channel, a channel near a `p:q` ratio slips at its distance from that
-/// ratio in hertz, and its wave crosses the trigger later as it falls behind. In the X-Y view
-/// a move of a `q`th of its period only starts the same figure from another point, so those
-/// moves are left out; the time view shows where the wave really is, so it keeps them.
-fn slips(freqs: [Option<f64>; 2], trigger: Option<usize>, rate: f64, gap: f64, xy: bool) -> [Option<Slip>; 2] {
+/// For each channel, the move that leaves the X-Y figure as it was. The trigger channel
+/// repeats each period. A channel near a `p:q` ratio to it restarts the same figure from
+/// another point after a `q`th of its period, because moving the trigger channel on by a
+/// whole period moves this one by `p/q` of its own.
+fn figure_steps(freqs: [Option<f64>; 2], trigger: Option<usize>, rate: f64) -> [Option<f64>; 2] {
     let Some(t) = trigger else { return [None; 2] };
     let Some(ft) = freqs[t] else { return [None; 2] };
     [0, 1].map(|c| {
         let fc = freqs[c]?;
         let period = rate / fc;
         if c == t {
-            return Some(Slip { step: period, expected: 0.0 });
+            return Some(period);
         }
-        let (p, q, _) = dsp::ratio(ft, fc);
-        let slip_hz = fc - ft * p as f64 / q as f64;
-        let step = if xy { period / q as f64 } else { period };
-        Some(Slip { step, expected: -slip_hz * gap * period })
+        Some(period / dsp::ratio(ft, fc).1 as f64)
     })
-}
-
-/// Whether any channel is expected to move more than a whole step of its picture between
-/// captures. Then the captures can't show how it got there, so sliding would only guess.
-fn too_fast(slips: &[Option<Slip>; 2]) -> bool {
-    slips.iter().flatten().any(|s| s.expected.abs() > s.step)
 }
 
 /// How many of `times` fall within the second before `now`.
@@ -2428,44 +2368,8 @@ mod tests {
         assert_eq!(between(&older, &newer, [None, None], [None; 2], 0.5).volts, older.volts);
     }
 
-    #[test]
-    fn a_fast_slip_slides_the_way_the_frequencies_say() {
-        // B slips back 0.54 of its 30-sample period between captures, which looks the same as
-        // moving forward 0.46 unless the expected slip decides.
-        let (older, newer) = (capture(0.0), capture(-16.2));
-        let rate = older.settings.rate();
-        let freqs = [Some(rate / 40.0), Some(rate / 30.0)];
-        let phase = |f: &Frame| dsp::crossing_phase(&f.volts[1], f.trigger, 30.0).unwrap();
-        let halfway = phase(&between(&older, &newer, freqs, [Some(Slip { step: 40.0, expected: 0.0 }), Some(Slip { step: 30.0, expected: -16.0 })], 0.5));
-        let want = (phase(&older) - 8.1).rem_euclid(30.0);
-        assert!((halfway - want).abs() < 0.2, "{halfway} against {want}");
-    }
 
-    #[test]
-    fn a_flat_fifth_of_a_four_to_five_pair_slips_later_by_the_figure_step() {
-        let rate = 39062.5;
-        let (fa, fb) = (349.38, 277.14);
-        let pb = rate / fb;
-        let [a, b] = slips([Some(fa), Some(fb)], Some(0), rate, 0.227, true);
-        let (a, b) = (a.unwrap(), b.unwrap());
-        assert_eq!(a.expected, 0.0);
-        // B runs 2.36 Hz slow of 4:5, so it crosses later each time, by 0.54 of its period.
-        assert!((b.expected / pb - 0.536).abs() < 0.01, "{}", b.expected / pb);
-        // In X-Y, a fifth of B's period only restarts the same figure.
-        assert!((b.step - pb / 5.0).abs() < 1e-9);
-        let [_, b_time] = slips([Some(fa), Some(fb)], Some(0), rate, 0.227, false);
-        assert!((b_time.unwrap().step - pb).abs() < 1e-9);
-        assert!(slips([Some(fa), Some(fb)], None, rate, 0.227, true).iter().all(Option::is_none));
-    }
 
-    #[test]
-    fn sliding_stops_when_the_figure_changes_more_than_once_between_captures() {
-        let slow = Slip { step: 28.0, expected: 9.0 };
-        let fast = Slip { step: 28.0, expected: -75.0 };
-        assert!(!too_fast(&[Some(Slip { step: 140.0, expected: 0.0 }), Some(slow)]));
-        assert!(too_fast(&[Some(Slip { step: 140.0, expected: 0.0 }), Some(fast)]));
-        assert!(!too_fast(&[None, None]));
-    }
 
     #[test]
     fn the_glow_drops_fast_then_lingers_like_phosphor() {
@@ -2479,5 +2383,28 @@ mod tests {
         let levels: Vec<f32> = (0..=20).map(|i| at(i * 50)).collect();
         assert!(levels.windows(2).all(|w| w[1] < w[0]), "{levels:?}");
         assert_eq!(at(1000), 0.0);
+    }
+
+    #[test]
+    fn in_x_y_a_four_to_five_pair_steps_by_a_fifth_of_b() {
+        let rate = 39062.5;
+        let (fa, fb) = (349.38, 277.14);
+        let [a, b] = figure_steps([Some(fa), Some(fb)], Some(0), rate);
+        assert!((a.unwrap() - rate / fa).abs() < 1e-9);
+        assert!((b.unwrap() - rate / fb / 5.0).abs() < 1e-9);
+        assert_eq!(figure_steps([Some(fa), Some(fb)], None, rate), [None, None]);
+    }
+
+    #[test]
+    fn the_figure_takes_the_smallest_change_between_captures() {
+        // B moves back 16.2 of its 30 samples. With a 4:5-style step of 6 samples, the same
+        // figure is reached by moving forward just 1.8, so halfway it has moved 0.9.
+        let (older, newer) = (capture(0.0), capture(-16.2));
+        let rate = older.settings.rate();
+        let freqs = [Some(rate / 40.0), Some(rate / 30.0)];
+        let phase = |f: &Frame| dsp::crossing_phase(&f.volts[1], f.trigger, 30.0).unwrap();
+        let halfway = phase(&between(&older, &newer, freqs, [Some(40.0), Some(6.0)], 0.5));
+        let want = (phase(&older) + 0.9).rem_euclid(30.0);
+        assert!((halfway - want).abs() < 0.2, "{halfway} against {want}");
     }
 }

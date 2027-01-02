@@ -113,7 +113,7 @@ These keys work in the time view. Some of them do something else in the other vi
 | `t` `e` `m` | Trigger source, edge, and auto or normal mode |
 | `s` | Single shot: wait for one trigger, then stop |
 | `f` | Fit the signal to the screen, with each input in its own half. In the X-Y view, go back to automatic scale and timebase |
-| `p` | Persistence, from 1 to 60 captures |
+| `p` | Glow time in the time view, from 0.2 to 5 seconds |
 | `v` | In the X-Y view, show a spot moving round the figure |
 | `d` | In the X-Y view, draw a figure from the selected input alone |
 | `space` | Stop or run |
@@ -128,13 +128,13 @@ You can still change the timebase and volts per division while stopped, which re
 
 ## Lissajous figures
 
-Patch one oscillator to input A and another to input B, then press `2`. The bottom line shows the nearest whole-number ratio and how many cents you are away from it. Tune until the figure stops turning. Press `p` for longer trails.
+Patch one oscillator to input A and another to input B, then press `2`. The bottom line shows the nearest whole-number ratio and how many cents you are away from it. Tune until the figure stops turning. The figure runs one capture behind and morphs smoothly from each capture to the next, by the smallest change. When the two oscillators are far from a whole-number ratio, the real figure changes faster than the scope can capture, so the morph is smoother and slower than reality.
 
 The X-Y view picks its own scale and timebase, and draws about one closed figure from each capture. This keeps the lines crisp when the oscillators are slightly out of tune, because the figure has no time to turn while it's being drawn. Press `←` or `→` to set the timebase by hand and draw the whole capture, or `f` to go back to automatic.
 
 Press `z` to fill the window with the figure and hide everything else, including the grid.
 
-Press `v` for a bright spot that goes round the figure with a fading tail. This is a slowed-down replay of the latest capture, and takes 1.5 seconds a lap. Persistence has no effect while it's on.
+Press `v` for a bright spot that goes round the figure with a fading tail. This is a slowed-down replay of the latest capture, and takes 1.5 seconds a lap.
 
 Press `d` to draw a figure from one oscillator. It plots the selected input against itself a quarter of a cycle later, so a sine makes a circle and other waves make their own shapes. Press `a` or `b` to choose the input.
 
