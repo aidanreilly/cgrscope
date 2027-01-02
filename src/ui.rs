@@ -331,7 +331,7 @@ pub fn run(name: String, dev: Device, view: View, graphics: Graphics) -> Result<
         view: View::Time,
         channel: 0,
         position: [0.0; 2],
-        persist: [1, 0],
+        persist: [2, 0],
         interp: [true, false],
         hidden: [false; 2],
         running: true,
@@ -1918,10 +1918,14 @@ fn speed_level(len_px: f32, pen: f32) -> f32 {
     if len_px <= slow { 1.0 } else { (slow / len_px).powf(0.25).max(0.35) }
 }
 
-/// Brightness of a capture `age` old: full at first, easing to nothing at `glow`.
+/// Brightness of a capture `age` old, like phosphor: a quick drop from full brightness
+/// to a dim afterglow, which lingers and reaches nothing at `glow`.
 fn glow_level(age: Duration, glow: Duration) -> f32 {
-    let t = (age.as_secs_f32() / glow.as_secs_f32()).min(1.0);
-    (1.0 - t).powi(2)
+    let t = age.as_secs_f32() / glow.as_secs_f32();
+    if t >= 1.0 {
+        return 0.0;
+    }
+    0.6 * (-t / 0.06).exp() + 0.4 * (1.0 - t).powf(1.5)
 }
 
 /// Like `glow_level`, but the newest capture stays lit until another replaces it.
@@ -2461,5 +2465,19 @@ mod tests {
         assert!(!too_fast(&[Some(Slip { step: 140.0, expected: 0.0 }), Some(slow)]));
         assert!(too_fast(&[Some(Slip { step: 140.0, expected: 0.0 }), Some(fast)]));
         assert!(!too_fast(&[None, None]));
+    }
+
+    #[test]
+    fn the_glow_drops_fast_then_lingers_like_phosphor() {
+        let g = Duration::from_secs(1);
+        let at = |ms: u64| glow_level(Duration::from_millis(ms), g);
+        // A sharp drop from the bright spot...
+        assert!(at(100) < 0.6, "{}", at(100));
+        // ...then a long, dim tail that is still there halfway and near the end.
+        assert!(at(500) > 0.1, "{}", at(500));
+        assert!(at(750) > 0.03, "{}", at(750));
+        let levels: Vec<f32> = (0..=20).map(|i| at(i * 50)).collect();
+        assert!(levels.windows(2).all(|w| w[1] < w[0]), "{levels:?}");
+        assert_eq!(at(1000), 0.0);
     }
 }
