@@ -1,6 +1,6 @@
 [package]
 name = "cgrscope"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2021"
 description = "Terminal oscilloscope for the Syscomp CircuitGear CGR-101"
 
